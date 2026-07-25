@@ -1,0 +1,12 @@
+# Swift build output
+mac/.build/
+*.dSYM/
+
+# Cross-compiled agent binary, produced by build.sh
+build/
+mac/Sources/RmMirror/Resources/rm-agent
+
+# Installers are published as GitHub release assets, not committed
+*.dmg
+
+.DS_Store

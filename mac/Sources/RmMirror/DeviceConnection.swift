@@ -1,0 +1,228 @@
+import CryptoKit
+import Foundation
+
+/// Deploys and launches the capture agent on the tablet over SSH.
+///
+/// SSH is used only for control. The pixels come back over a plain TCP socket
+/// on the USB link, because the tablet's 1 GHz core cannot encrypt a video
+/// stream anywhere near fast enough.
+///
+/// Nothing is installed: the agent is written to /tmp, which is a tmpfs, so it
+/// vanishes when the tablet reboots.
+/// Immutable after construction, so it is safe to use from the background task
+/// that performs the (blocking) SSH work.
+final class DeviceConnection: @unchecked Sendable {
+    static let host = "10.11.99.1"
+    static let port: UInt16 = 9876
+    static let remotePath = "/tmp/rm-agent"
+
+    enum ConnectionError: LocalizedError {
+        case agentResourceMissing
+        case sshFailed(status: Int32, output: String)
+        case authenticationFailed
+
+        var errorDescription: String? {
+            switch self {
+            case .agentResourceMissing:
+                return "The bundled rm-agent binary is missing. Run ./build.sh."
+            case .authenticationFailed:
+                return """
+                    Could not authenticate to the reMarkable over SSH.
+                    Add your key with ssh-copy-id, or check the root password under
+                    Settings → General → Help → About → Copyright and licenses.
+                    """
+            case .sshFailed(let status, let output):
+                return "SSH command failed (exit \(status)): \(output)"
+            }
+        }
+    }
+
+    /// A running agent. Killing this tears the agent down on the tablet.
+    ///
+    /// Created on a background task and then handed to the main actor.
+    /// Foundation's Process and Pipe are safe for the small set of operations
+    /// used here, and `terminate()` guards on `isRunning`.
+    final class AgentProcess: @unchecked Sendable {
+        private let process: Process
+        /// Held open deliberately: the agent watches stdin and exits when this
+        /// pipe closes, so the tablet is never left with a stray process.
+        private let stdin: Pipe
+        private let log: Pipe
+
+        init(process: Process, stdin: Pipe, log: Pipe) {
+            self.process = process
+            self.stdin = stdin
+            self.log = log
+        }
+
+        var isRunning: Bool { process.isRunning }
+
+        func terminate() {
+            log.fileHandleForReading.readabilityHandler = nil
+            guard process.isRunning else { return }
+            try? stdin.fileHandleForWriting.close()
+            process.terminate()
+        }
+    }
+
+    private let identityFile: String?
+
+    init() {
+        // Prefer a key the user already has; fall back to whatever ssh's own
+        // defaults turn up.
+        let candidate = NSString(string: "~/.ssh/remarkable").expandingTildeInPath
+        identityFile = FileManager.default.fileExists(atPath: candidate) ? candidate : nil
+    }
+
+    /// Flags dropbear on the tablet needs from a current OpenSSH client. The
+    /// tablet still offers an RSA host key, which OpenSSH refuses by default.
+    private var sshOptions: [String] {
+        var args = [
+            "-o", "HostKeyAlgorithms=+ssh-rsa",
+            "-o", "PubkeyAcceptedAlgorithms=+ssh-rsa",
+            "-o", "StrictHostKeyChecking=accept-new",
+            "-o", "UserKnownHostsFile=\(Self.knownHostsPath)",
+            "-o", "ConnectTimeout=8",
+            "-o", "BatchMode=yes",
+        ]
+        if let identityFile {
+            args += ["-i", identityFile, "-o", "IdentitiesOnly=yes"]
+        }
+        return args
+    }
+
+    private static var knownHostsPath: String {
+        let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("RmMirror", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent("known_hosts").path
+    }
+
+    /// Runs one command on the tablet and waits for it to finish.
+    @discardableResult
+    private func run(_ remoteCommand: String, stdin input: Data? = nil) throws -> String {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
+        process.arguments = sshOptions + ["root@\(Self.host)", remoteCommand]
+
+        let out = Pipe()
+        let err = Pipe()
+        let inPipe = Pipe()
+        process.standardOutput = out
+        process.standardError = err
+        process.standardInput = inPipe
+
+        try process.run()
+
+        // Write the payload on a background queue so a large binary can't
+        // deadlock against a full pipe buffer.
+        if let input {
+            DispatchQueue.global(qos: .userInitiated).async {
+                inPipe.fileHandleForWriting.write(input)
+                try? inPipe.fileHandleForWriting.close()
+            }
+        } else {
+            try? inPipe.fileHandleForWriting.close()
+        }
+
+        let stdout = out.fileHandleForReading.readDataToEndOfFile()
+        let stderr = err.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+
+        guard process.terminationStatus == 0 else {
+            let message = String(decoding: stderr, as: UTF8.self)
+            if message.contains("Permission denied") || message.contains("publickey") {
+                throw ConnectionError.authenticationFailed
+            }
+            throw ConnectionError.sshFailed(status: process.terminationStatus, output: message)
+        }
+        return String(decoding: stdout, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Uploads the agent if the tablet doesn't already have this exact build,
+    /// then starts it. Returns a handle whose lifetime bounds the agent's.
+    func startAgent(maxFPS: Double) throws -> AgentProcess {
+        guard let url = Bundle.module.url(forResource: "rm-agent", withExtension: nil),
+            let binary = try? Data(contentsOf: url)
+        else {
+            throw ConnectionError.agentResourceMissing
+        }
+
+        let localDigest = Insecure.MD5.hash(data: binary).map { String(format: "%02x", $0) }.joined()
+        let remoteDigest = try run("md5sum \(Self.remotePath) 2>/dev/null | cut -d' ' -f1")
+
+        if remoteDigest != localDigest {
+            // Write to a temporary name and move into place: overwriting a
+            // running binary fails with ETXTBSY.
+            try run(
+                """
+                cat > \(Self.remotePath).new \
+                && chmod +x \(Self.remotePath).new \
+                && mv \(Self.remotePath).new \(Self.remotePath)
+                """,
+                stdin: binary)
+        }
+
+        // Clear out any agent left over from a previous run before rebinding
+        // the port.
+        _ = try? run("kill $(pidof rm-agent) 2>/dev/null; sleep 1; true")
+
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
+        process.arguments =
+            sshOptions + [
+                "root@\(Self.host)",
+                "exec \(Self.remotePath) -listen \(Self.host):\(Self.port) "
+                    + "-maxfps \(String(format: "%.1f", maxFPS)) -clientwait 30s",
+            ]
+
+        let inPipe = Pipe()
+        let logPipe = Pipe()
+        process.standardInput = inPipe
+        // Both streams go to the same pipe, and it must actually be drained:
+        // the agent logs periodically, and an unread pipe fills its 64 KB
+        // buffer and then blocks the agent mid-write.
+        process.standardOutput = logPipe
+        process.standardError = logPipe
+
+        logPipe.fileHandleForReading.readabilityHandler = { handle in
+            let data = handle.availableData
+            guard !data.isEmpty else {
+                handle.readabilityHandler = nil
+                return
+            }
+            let text = String(decoding: data, as: UTF8.self)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !text.isEmpty {
+                FileHandle.standardError.write(Data("[agent] \(text)\n".utf8))
+            }
+        }
+
+        try process.run()
+
+        return AgentProcess(process: process, stdin: inPipe, log: logPipe)
+    }
+
+    /// Cheap check for whether the tablet is plugged in and its USB network is up.
+    static func isDeviceReachable() -> Bool {
+        var address = sockaddr_in()
+        address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_port = UInt16(22).bigEndian
+        address.sin_addr.s_addr = inet_addr(host)
+
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+
+        var timeout = timeval(tv_sec: 1, tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+
+        let result = withUnsafePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        return result == 0
+    }
+}

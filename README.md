@@ -1,0 +1,124 @@
+# reMarkable Mirror
+
+Mirrors a reMarkable 2's screen to a macOS window over the USB cable. Plug the
+tablet in, open the app, and the screen appears.
+
+Nothing is installed on the tablet. The capture agent is copied to `/tmp`,
+which is a tmpfs, so it is gone after a reboot — and it is killed the moment
+you quit the app.
+
+## Why not the official app
+
+The reMarkable desktop app mirrors over Wi-Fi, which keeps the radio powered
+and makes the tablet do the encoding. Over USB the tablet is charging anyway,
+and this sends only the pixels that changed.
+
+## Build
+
+Needs Go (for the tablet agent) and Xcode's Swift toolchain.
+
+```sh
+brew install go
+./build.sh                    # debug build, app at mac/.build/…/RmMirror
+packaging/package.sh 1.0.0    # release .app + DMG
+```
+
+`build.sh` cross-compiles the agent to `linux/arm/v7` and embeds it in the app
+bundle, so the app always ships a matching agent.
+
+## Connecting
+
+The app uses `/usr/bin/ssh` and prefers the key at `~/.ssh/remarkable`. If you
+don't have a key on the device, the root password is on the tablet under
+**Settings → General → Help → About → Copyright and licenses**, below the
+"GPLv3 Compliance" heading.
+
+The tablet's dropbear still offers an RSA host key, which current OpenSSH
+rejects by default, so the app passes `HostKeyAlgorithms=+ssh-rsa`. Known-hosts
+are kept in `~/Library/Application Support/RmMirror/known_hosts` rather than
+your personal file.
+
+## How it works
+
+The rM2's `/dev/fb0` is a stub — the real pixels live inside the `xochitl`
+process. The agent:
+
+1. finds the PID whose `/proc/<pid>/exe` is `/usr/bin/xochitl`,
+2. reads `/proc/<pid>/maps` and takes the start of the mapping **after** the
+   `/dev/fb0` one, plus a firmware-dependent offset and 8 bytes,
+3. `pread`s frames out of `/proc/<pid>/mem` at that address.
+
+Firmware layout, detected from `IMG_VERSION` in `/etc/os-release`:
+
+| Firmware | Stored as | Format | Offset |
+|---|---|---|---|
+| `< 3.24` | 1872 × 1404 | gray16le, 2 B/px | `0` |
+| `>= 3.24` | 1404 × 1872 | BGRA32, 4 B/px | `2629632` |
+
+Pixels never travel over SSH — the tablet's CPU cannot encrypt a video stream
+at any useful rate. SSH only deploys and launches the agent; the agent then
+serves frames over plain TCP, bound to `10.11.99.1:9876` so the stream is not
+reachable over Wi-Fi even when Wi-Fi is on. The app holds the agent's stdin
+open, and the agent exits when that closes.
+
+Each frame is diffed against the previous one in 64×64 tiles. Only changed
+tiles are sent, collapsed to one byte per pixel unless the tile actually
+carries color, then LZ4-compressed in the standard block format — which macOS
+decodes natively as `COMPRESSION_LZ4_RAW`, so the app needs no third-party
+dependencies. The renderer uploads only the changed tiles into a Metal texture.
+
+## Staying cheap when nothing is happening
+
+Looking at the screen costs about 61 ms of CPU, so the trick is to look as
+rarely as possible. Capture is driven by the tablet's own input devices rather
+than by a timer:
+
+- **Drawing or touching** — the agent reads `/dev/input/event0`–`event2` and
+  wakes the moment the pen presses down (hover doesn't count) or a finger
+  lands. Captures at the full rate, and keeps going for 1.5 s after the last
+  event so late renders are not missed.
+- **Idle** — the loop blocks entirely. A safety poll still looks occasionally,
+  for changes no input event announces, starting at 250 ms and doubling up to
+  5 s the longer the screen stays still.
+- **Window not visible** — minimise the window, cover it, or switch Space and
+  the app tells the agent to stop completely. The tablet then does nothing at
+  all.
+
+A changing screen also counts as activity, so if the input devices ever can't
+be opened the mirror still works, just with a slightly later first stroke.
+
+## Measured on firmware 3.27.3
+
+| | |
+|---|---|
+| Framebuffer read | 20 ms/frame (10.5 MB at ~526 MB/s) |
+| Diff + encode | 41 ms/frame |
+| **Ceiling while drawing** | **~16 fps** |
+| First (full) frame | 10.5 MB → 150 KB on the wire, 17× |
+| Idle traffic | ~2 bytes every 2 s |
+| **CPU, idle** | **~1% of one core** |
+| **CPU, window hidden** | **0%** |
+| CPU while drawing | ~100% of one core (of two); `xochitl` stays at 2% |
+
+The ceiling is memory bandwidth, not USB and not compression: every frame has
+to stream the new framebuffer and the previous one. Replacing the previous-frame
+comparison with per-tile FNV hashing halves the bytes touched and still runs
+2× slower, because `bytes.Equal` is hand-written assembly and a Go multiply
+chain is not. (goMarkableStream uses xxhash, which is built to avoid exactly
+the serial-dependency problem that made FNV slow, so that approach may well
+win where this one lost — it hasn't been tried here.) 16 fps is roughly the
+rate the e-ink panel itself updates at.
+
+## Debugging the agent
+
+Run it directly on the tablet:
+
+```sh
+ssh root@10.11.99.1 /tmp/rm-agent -bench 40      # time read vs. encode
+ssh root@10.11.99.1 /tmp/rm-agent -png /tmp/f.png # capture one frame
+ssh root@10.11.99.1 /tmp/rm-agent -scan /tmp/scan # try every known layout
+```
+
+If a firmware update moves the framebuffer, `-png` still produces a
+recognizable but shifted image; rows of shift × stride gives the correction,
+which you can pass back with `-offset`.
