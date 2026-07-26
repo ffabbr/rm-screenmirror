@@ -12,6 +12,9 @@ struct RmMirrorApp: App {
         // identically titled windows are needlessly confusing.
         Window("reMarkable Mirror", id: "mirror") {
             MirrorWindow(session: session)
+                // Roughly the tablet's own 3:4, small enough to tuck beside
+                // something else but still large enough to read handwriting.
+                .frame(minWidth: 460, minHeight: 620)
                 .onAppear { session.start() }
         }
         .defaultSize(width: 540, height: 720)
@@ -30,6 +33,14 @@ struct MirrorWindow: View {
     @Bindable var session: MirrorSession
     @State private var rotationSteps = 0
     @State private var alwaysOnTop = false
+    @AppStorage(ToolbarRatePreference.key) private var wantsRateSlider = true
+    @State private var isWideEnoughForRateSlider = true
+
+    /// Window width below which the rate slider is dropped from the toolbar.
+    /// Measured: at 480pt the title, slider and buttons no longer fit and
+    /// AppKit collapses the lot behind an overflow chevron, which is worse
+    /// than not offering the slider at all.
+    private static let rateSliderMinimumWidth: CGFloat = 500
 
     var body: some View {
         MetalMirrorView(session: session, rotationSteps: rotationSteps)
@@ -40,7 +51,52 @@ struct MirrorWindow: View {
             .onReceive(visibilityEvents) { _ in
                 session.isWindowVisible = Self.mirrorWindowIsVisible()
             }
+            // Track the width so the toolbar can drop the slider once the bar
+            // gets tight.
+            .background {
+                GeometryReader { proxy in
+                    Color.clear
+                        .onChange(of: proxy.size.width, initial: true) { _, width in
+                            isWideEnoughForRateSlider = width >= Self.rateSliderMinimumWidth
+                        }
+                }
+            }
             .toolbar {
+                // Declared first so it sits left of the buttons, and kept in
+                // its own group with a spacer after it so it reads as a
+                // separate control rather than a fourth button. Settings keeps
+                // its own copy either way, with room to explain what the rate
+                // costs the tablet.
+                if wantsRateSlider && isWideEnoughForRateSlider {
+                    ToolbarItemGroup {
+                        // No `step:`, even though this is a stepped control:
+                        // that is what makes AppKit draw tick marks under the
+                        // track, and they are too fussy for the toolbar. The
+                        // binding rounds to a step anyway, so the knob still
+                        // snaps — it just does it quietly.
+                        Slider(value: $session.captureStep, in: CaptureRate.stepRange) {
+                            Text("Update rate")
+                        } minimumValueLabel: {
+                            Image(systemName: "leaf")
+                        } maximumValueLabel: {
+                            Image(systemName: "hare")
+                        }
+                        .controlSize(.small)
+                        .imageScale(.small)
+                        .foregroundStyle(.secondary)
+                        .frame(width: 160)
+                        // Keeps the leaf and hare off the edge of the pill.
+                        .padding(.horizontal, 8)
+                        .help("Update rate: \(CaptureRate.describe(fps: session.maxFPS))")
+                    }
+
+                    // Only Tahoe draws toolbar items as grouped pills, and only
+                    // there does anything need to break them apart.
+                    if #available(macOS 26.0, *) {
+                        ToolbarSpacer(.fixed)
+                    }
+                }
+
                 ToolbarItemGroup {
                     Button {
                         rotationSteps = (rotationSteps + 1) & 3

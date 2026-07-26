@@ -1,25 +1,24 @@
 import SwiftUI
 
+/// Whether the mirror window's toolbar carries a copy of the rate slider.
+/// Shared between the toolbar and the Settings toggle that controls it.
+enum ToolbarRatePreference {
+    static let key = "showsRateSliderInToolbar"
+}
+
 /// The Settings window, reachable from the app menu or with ⌘,.
 ///
-/// One decision matters here, so there is one control: how hard the tablet
-/// should work to keep the mirror current.
+/// The rate lives here in full — with what it costs the tablet spelled out —
+/// whether or not the toolbar is also showing it.
 struct SettingsView: View {
     @Bindable var session: MirrorSession
-
-    /// The slider drives position rather than fps directly, so the log mapping
-    /// stays in one place and dragging feels even across the whole range.
-    private var position: Binding<Double> {
-        Binding(
-            get: { CaptureRate.position(for: session.maxFPS) },
-            set: { session.maxFPS = CaptureRate.fps(at: $0) })
-    }
+    @AppStorage(ToolbarRatePreference.key) private var showsInToolbar = true
 
     var body: some View {
         Form {
             Section {
                 VStack(alignment: .leading, spacing: 10) {
-                    Slider(value: position, in: 0...1) {
+                    Slider(value: $session.captureStep, in: CaptureRate.stepRange, step: 1) {
                         Text("Update rate")
                     } minimumValueLabel: {
                         Label("Efficient", systemImage: "leaf")
@@ -53,6 +52,20 @@ struct SettingsView: View {
                     """
                     When you stop, the tablet idles regardless of this setting, \
                     and it stops entirely while this window isn't visible.
+                    """
+                )
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Section {
+                Toggle("Show in the toolbar", isOn: $showsInToolbar)
+            } footer: {
+                Text(
+                    """
+                    Puts the same slider next to the mirror's window controls. \
+                    It hides itself when the window is too narrow for it.
                     """
                 )
                 .font(.caption)

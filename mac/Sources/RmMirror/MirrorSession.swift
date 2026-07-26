@@ -29,6 +29,14 @@ final class MirrorSession {
         }
     }
 
+    /// `maxFPS` as an index into `CaptureRate.steps`. Both the toolbar and the
+    /// settings slider bind to this, so the ladder lives in exactly one place.
+    /// It is a `Double` because that is what `Slider` binds to.
+    var captureStep: Double {
+        get { Double(CaptureRate.step(for: maxFPS)) }
+        set { maxFPS = CaptureRate.fps(atStep: Int(newValue.rounded())) }
+    }
+
     static let captureRateKey = "captureRateFPS"
 
     init() {
