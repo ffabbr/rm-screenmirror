@@ -20,6 +20,17 @@ struct RmMirrorApp: App {
         .defaultSize(width: 540, height: 720)
         .commands {
             CommandGroup(replacing: .newItem) {}
+
+            // ⌃⌘F is the system binding and stays; this is a second one that
+            // does not need the window to give up the Command key.
+            CommandGroup(after: .windowArrangement) {
+                Button("Toggle Full Screen") {
+                    let window = NSApplication.shared.keyWindow
+                        ?? NSApplication.shared.windows.first(where: { $0.isMirrorWindow })
+                    window?.toggleFullScreen(nil)
+                }
+                .keyboardShortcut("f", modifiers: [.control, .option])
+            }
         }
 
         // Gives the app-menu "Settings…" item and its ⌘, shortcut for free.
@@ -31,16 +42,28 @@ struct RmMirrorApp: App {
 
 struct MirrorWindow: View {
     @Bindable var session: MirrorSession
-    @State private var rotationSteps = 0
+    /// Turns the user has asked for on top of whatever the tablet reports.
+    /// Keeping the two apart is what lets the button win: auto-rotation moves
+    /// the baseline, and the user's correction rides along with it instead of
+    /// being wiped out by the next rotation.
+    @State private var manualTurns = 0
     @State private var alwaysOnTop = false
     @AppStorage(ToolbarRatePreference.key) private var wantsRateSlider = true
     @State private var isWideEnoughForRateSlider = true
+    @State private var optionIsDown = false
+    @State private var modifierMonitor: Any?
 
     /// Window width below which the rate slider is dropped from the toolbar.
     /// Measured: at 480pt the title, slider and buttons no longer fit and
     /// AppKit collapses the lot behind an overflow chevron, which is worse
     /// than not offering the slider at all.
     private static let rateSliderMinimumWidth: CGFloat = 500
+
+    /// What the mirror is actually drawn at: the tablet's own orientation,
+    /// plus the user's turns.
+    private var rotationSteps: Int {
+        (session.orientation.rotationSteps + manualTurns) & 3
+    }
 
     var body: some View {
         MetalMirrorView(session: session, rotationSteps: rotationSteps)
@@ -50,6 +73,26 @@ struct MirrorWindow: View {
             // alone misses app-level hiding, so watch each route explicitly.
             .onReceive(visibilityEvents) { _ in
                 session.isWindowVisible = Self.mirrorWindowIsVisible()
+            }
+            // Track Option so the rotate button can show which way it will go.
+            // A local monitor only sees events while this app is active, so
+            // releasing Option in another app never reaches us — hence also
+            // clearing the flag whenever we stop being frontmost.
+            .onAppear {
+                modifierMonitor = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) {
+                    event in
+                    optionIsDown = event.modifierFlags.contains(.option)
+                    return event
+                }
+            }
+            .onDisappear {
+                if let modifierMonitor { NSEvent.removeMonitor(modifierMonitor) }
+                modifierMonitor = nil
+            }
+            .onReceive(NotificationCenter.default.publisher(
+                for: NSApplication.didResignActiveNotification)
+            ) { _ in
+                optionIsDown = false
             }
             // Track the width so the toolbar can drop the slider once the bar
             // gets tight.
@@ -98,12 +141,20 @@ struct MirrorWindow: View {
                 }
 
                 ToolbarItemGroup {
+                    // Holding Option flips the button to its opposite, the way
+                    // Option does throughout the system. `& 3` on +3 is the
+                    // same as -1 without going negative.
                     Button {
-                        rotationSteps = (rotationSteps + 1) & 3
+                        manualTurns = (manualTurns + (optionIsDown ? 3 : 1)) & 3
                     } label: {
-                        Label("Rotate", systemImage: "rotate.right")
+                        Label(
+                            optionIsDown ? "Rotate Left" : "Rotate Right",
+                            systemImage: optionIsDown ? "rotate.left" : "rotate.right")
                     }
-                    .help("Rotate 90°")
+                    .help(
+                        optionIsDown
+                            ? "Rotate 90° counter-clockwise"
+                            : "Rotate 90° clockwise — hold ⌥ to reverse")
 
                     Toggle(isOn: $alwaysOnTop) {
                         Label("Float", systemImage: "pin")
@@ -147,6 +198,12 @@ struct MirrorWindow: View {
         case .failed(let message):
             OverlayCard(systemImage: "exclamationmark.triangle", title: "Can't connect") {
                 Text(message)
+                // The session retries on its own now, so the button is a way to
+                // skip the wait rather than the only way out.
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.small)
+                    Text("Retrying…")
+                }
                 Button("Try Again") { session.restart() }
                     .buttonStyle(.borderedProminent)
             }

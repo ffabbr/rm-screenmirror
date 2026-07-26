@@ -38,6 +38,43 @@ rejects by default, so the app passes `HostKeyAlgorithms=+ssh-rsa`. Known-hosts
 are kept in `~/Library/Application Support/RmMirror/known_hosts` rather than
 your personal file.
 
+## Rotation
+
+The mirror follows the tablet: open a landscape document and the window turns
+with it. The framebuffer is portrait-shaped however the tablet is held —
+landscape content is drawn rotated *into* that portrait buffer — so the pixels
+cannot tell you which way up they are, and a document's stored `orientation` is
+a property of the document rather than of what is on screen. Instead the agent
+follows xochitl's own state machine, which logs every rotation to the journal:
+
+```
+rm.orientationmodule  Setting new orientation InvertedLandscape (setOrientation …)
+```
+
+Note that xochitl colours its own log messages, so the orientation name is
+followed by an ANSI escape rather than a space.
+
+The toolbar button turns the mirror on top of whatever the tablet reports, so
+it always wins, and the correction survives the next rotation. Hold **⌥** to
+turn the other way. **⌃⌥F** toggles full screen, alongside the system's ⌃⌘F.
+
+## Losing the cable
+
+Unplugging is not an error, and neither is a tablet that is still booting: the
+app keeps retrying with a backoff, watches for the USB interface appearing, and
+reconnects on its own. Three things are worth knowing if you touch this code:
+
+- macOS ignores `SO_SNDTIMEO` for `connect()`. A blocking probe against a
+  tablet that is plugged in but not yet answering — the first second or two
+  after replugging — stalls for the kernel's full 75-second TCP timeout, so the
+  probe is a non-blocking connect polled with its own deadline.
+- Whether the cable is in is read from the interface list, not inferred from a
+  failed connection, so "connect the tablet" and "looking for reMarkable" are
+  never confused and the check cannot block.
+- A pulled cable does not reliably surface as a socket error; the stream can
+  just go quiet. The agent heartbeats every 2 s so silence is distinguishable
+  from an idle screen.
+
 ## How it works
 
 The rM2's `/dev/fb0` is a stub — the real pixels live inside the `xochitl`

@@ -203,8 +203,45 @@ final class DeviceConnection: @unchecked Sendable {
         return AgentProcess(process: process, stdin: inPipe, log: logPipe)
     }
 
+    /// Whether the tablet's USB network interface exists on this machine at
+    /// all — that is, whether the cable is in.
+    ///
+    /// This is the difference between "no reMarkable is connected" and "one is
+    /// connected but not answering yet", and the two deserve different things
+    /// on screen. It reads the interface list, so it is instant and cannot
+    /// block the way a connection attempt can.
+    static func hasUSBLink() -> Bool {
+        // The tablet hands out addresses on its own /24; either end being
+        // present means the link is up.
+        let prefix = host.split(separator: ".").prefix(3).joined(separator: ".") + "."
+
+        var head: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&head) == 0, let head else { return false }
+        defer { freeifaddrs(head) }
+
+        for interface in sequence(first: head, next: { $0.pointee.ifa_next }) {
+            guard let addr = interface.pointee.ifa_addr,
+                addr.pointee.sa_family == UInt8(AF_INET),
+                interface.pointee.ifa_flags & UInt32(IFF_UP) != 0
+            else { continue }
+
+            var storage = sockaddr_in()
+            memcpy(&storage, addr, MemoryLayout<sockaddr_in>.size)
+            if String(cString: inet_ntoa(storage.sin_addr)).hasPrefix(prefix) {
+                return true
+            }
+        }
+        return false
+    }
+
     /// Cheap check for whether the tablet is plugged in and its USB network is up.
-    static func isDeviceReachable() -> Bool {
+    ///
+    /// Deliberately a non-blocking connect polled with a deadline. A plain
+    /// blocking connect cannot be bounded here: macOS ignores `SO_SNDTIMEO`
+    /// for connect, so a cable that is in but not yet answering — precisely
+    /// what you get for a second or two after replugging — stalls for the
+    /// kernel's full 75-second TCP timeout, freezing the whole retry loop.
+    static func isDeviceReachable(timeout: TimeInterval = 0.7) -> Bool {
         var address = sockaddr_in()
         address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
         address.sin_family = sa_family_t(AF_INET)
@@ -215,14 +252,27 @@ final class DeviceConnection: @unchecked Sendable {
         guard fd >= 0 else { return false }
         defer { close(fd) }
 
-        var timeout = timeval(tv_sec: 1, tv_usec: 0)
-        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+        let flags = fcntl(fd, F_GETFL, 0)
+        guard flags >= 0, fcntl(fd, F_SETFL, flags | O_NONBLOCK) >= 0 else { return false }
 
         let result = withUnsafePointer(to: &address) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
                 connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
             }
         }
-        return result == 0
+        if result == 0 { return true }
+        // Anything else — no route, refused — is an immediate no.
+        guard errno == EINPROGRESS else { return false }
+
+        var descriptor = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+        guard poll(&descriptor, 1, Int32(timeout * 1000)) == 1 else { return false }
+
+        // Writable only means the attempt finished; SO_ERROR says how.
+        var socketError: Int32 = 0
+        var length = socklen_t(MemoryLayout<Int32>.size)
+        guard getsockopt(fd, SOL_SOCKET, SO_ERROR, &socketError, &length) == 0 else {
+            return false
+        }
+        return socketError == 0
     }
 }

@@ -147,6 +147,8 @@ func serve(fb *Framebuffer, addr string, maxFPS float64, grace, idlePoll, client
 		logf("no input devices available; falling back to change-driven polling")
 	}
 
+	orientation := WatchOrientation(done)
+
 	idleTimer := time.AfterFunc(clientWait, func() { shutdown("no client connected") })
 
 	for {
@@ -166,7 +168,7 @@ func serve(fb *Framebuffer, addr string, maxFPS float64, grace, idlePoll, client
 			tcp.SetNoDelay(true)
 		}
 		logf("client connected from %s", conn.RemoteAddr())
-		streamTo(conn, fb, watcher, maxFPS, grace, idlePoll, done)
+		streamTo(conn, fb, watcher, orientation, maxFPS, grace, idlePoll, done)
 		conn.Close()
 		logf("client disconnected")
 
@@ -177,6 +179,19 @@ func serve(fb *Framebuffer, addr string, maxFPS float64, grace, idlePoll, client
 		}
 		idleTimer.Reset(clientWait)
 	}
+}
+
+// lockedWriter serialises the capture loop's frames against the orientation
+// watcher's messages.
+type lockedWriter struct {
+	mu sync.Mutex
+	w  io.Writer
+}
+
+func (l *lockedWriter) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.w.Write(p)
 }
 
 // writeHello sends the one-time stream header describing the geometry.
@@ -205,12 +220,25 @@ func writeHello(w io.Writer, layout Layout) error {
 // costs about 12% of a core.
 func streamTo(
 	conn net.Conn, fb *Framebuffer, watcher *ActivityWatcher,
+	orientation *orientationWatcher,
 	maxFPS float64, grace, idlePoll time.Duration, done <-chan struct{},
 ) {
-	if err := writeHello(conn, fb.Layout); err != nil {
+	// Rotations arrive on the watcher's own goroutine, so every write to the
+	// socket has to go through one lock or two messages could interleave and
+	// leave the client parsing garbage.
+	out := &lockedWriter{w: conn}
+
+	if err := writeHello(out, fb.Layout); err != nil {
 		logf("write hello: %v", err)
 		return
 	}
+
+	orientation.Attach(func(value uint8) {
+		if _, err := out.Write(orientationMessage(value)); err != nil {
+			vlogf("orientation write: %v", err)
+		}
+	})
+	defer orientation.Detach()
 
 	// The client can pause us and change the capture rate on the fly, so a
 	// settings slider does not have to restart the agent.
@@ -272,7 +300,7 @@ func streamTo(
 		// Send whenever something changed, plus a periodic heartbeat so the
 		// client can tell the difference between "idle" and "hung".
 		if tiles > 0 || time.Since(lastSend) > 2*time.Second {
-			if _, err := conn.Write(body); err != nil {
+			if _, err := out.Write(body); err != nil {
 				vlogf("write: %v", err)
 				return
 			}

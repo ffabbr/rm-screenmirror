@@ -20,7 +20,22 @@ const (
 // Frame header flag bits.
 const (
 	flagLZ4 uint8 = 1 << 0
+	// The message is not pixels at all: a one-byte orientation code. Riding
+	// the frame header rather than inventing a second channel keeps the
+	// stream a single ordered sequence, so a rotation can never be applied
+	// out of step with the frames around it.
+	flagOrientation uint8 = 1 << 1
 )
+
+// orientationMessage builds the out-of-band frame announcing a rotation.
+func orientationMessage(value uint8) []byte {
+	out := make([]byte, 10)
+	out[0] = flagOrientation
+	binary.LittleEndian.PutUint32(out[1:5], 1)
+	binary.LittleEndian.PutUint32(out[5:9], 1)
+	out[9] = value
+	return out
+}
 
 // Encoder turns successive raw framebuffer reads into a stream of changed
 // tiles. E-ink usage typically dirties a few percent of the screen per frame,

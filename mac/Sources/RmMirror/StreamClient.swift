@@ -62,6 +62,7 @@ final class StreamClient: @unchecked Sendable {
     private let queue = DispatchQueue(label: "rm.stream")
 
     var onReady: (@Sendable (StreamInfo) -> Void)?
+    var onOrientation: (@Sendable (UInt8) -> Void)?
     var onFrame: (@Sendable () -> Void)?
     var onStats: (@Sendable (StreamStats) -> Void)?
     var onError: (@Sendable (Error) -> Void)?
@@ -72,6 +73,36 @@ final class StreamClient: @unchecked Sendable {
     private var frameCount = 0
     private var byteCount = 0
     private var windowStart = Date()
+    private var isReady = false
+
+    /// Read from the main actor by the session's watchdog, written on `queue`,
+    /// hence the lock.
+    private let activityLock = NSLock()
+    private var lastMessage = Date()
+
+    /// How long the tablet has been silent. The agent heartbeats every two
+    /// seconds, so anything much larger than that means trouble.
+    var secondsSinceLastMessage: TimeInterval {
+        activityLock.lock()
+        defer { activityLock.unlock() }
+        return Date().timeIntervalSince(lastMessage)
+    }
+
+    private func noteActivity() {
+        activityLock.lock()
+        defer { activityLock.unlock() }
+        lastMessage = Date()
+    }
+
+    /// Frame header flag bits, matching the agent's.
+    private static let flagLZ4: UInt8 = 1 << 0
+    private static let flagOrientation: UInt8 = 1 << 1
+
+    /// NWConnection retries a refused endpoint indefinitely, sitting in
+    /// `.waiting` without ever reporting an error. If the agent died before it
+    /// bound the port, that left the window on "Connecting to stream…" forever,
+    /// so give becoming ready a deadline of its own.
+    private static let readyTimeout: TimeInterval = 10
 
     init(store: FrameStore) {
         self.store = store
@@ -80,16 +111,19 @@ final class StreamClient: @unchecked Sendable {
     enum StreamError: LocalizedError {
         case badHeader
         case disconnected
+        case timedOut
 
         var errorDescription: String? {
             switch self {
             case .badHeader: return "The tablet sent an unrecognized stream header."
             case .disconnected: return "The connection to the reMarkable closed."
+            case .timedOut: return "The reMarkable did not accept the video connection."
             }
         }
     }
 
     func connect() {
+        noteActivity()
         let endpoint = NWEndpoint.hostPort(
             host: .init(DeviceConnection.host),
             port: .init(rawValue: DeviceConnection.port)!)
@@ -104,6 +138,8 @@ final class StreamClient: @unchecked Sendable {
             guard let self else { return }
             switch state {
             case .ready:
+                self.isReady = true
+                self.noteActivity()
                 self.receive()
             case .failed(let error):
                 self.onError?(error)
@@ -114,6 +150,13 @@ final class StreamClient: @unchecked Sendable {
             }
         }
         connection.start(queue: queue)
+
+        // The handler above and this block both run on `queue`, so reading
+        // `isReady` here needs no further synchronisation.
+        queue.asyncAfter(deadline: .now() + Self.readyTimeout) { [weak self] in
+            guard let self, !self.isReady, self.connection === connection else { return }
+            self.onError?(StreamError.timedOut)
+        }
     }
 
     /// Tells the tablet whether anyone is actually looking. When the mirror
@@ -121,6 +164,9 @@ final class StreamClient: @unchecked Sendable {
     /// tablet from idling to doing nothing at all.
     func setWatching(_ watching: Bool) {
         guard let connection else { return }
+        // Resuming restarts the heartbeat from now, so the stall watchdog must
+        // not count the paused stretch against the tablet.
+        if watching { noteActivity() }
         connection.send(
             content: Data([watching ? 0x01 : 0x00]), completion: .contentProcessed { _ in })
     }
@@ -138,6 +184,7 @@ final class StreamClient: @unchecked Sendable {
     func disconnect() {
         connection?.cancel()
         connection = nil
+        isReady = false
         buffer.removeAll()
         info = nil
         store.reset()
@@ -153,6 +200,7 @@ final class StreamClient: @unchecked Sendable {
                 return
             }
             if let data, !data.isEmpty {
+                self.noteActivity()
                 self.buffer.append(data)
                 self.byteCount += data.count
                 self.consume()
@@ -201,9 +249,16 @@ final class StreamClient: @unchecked Sendable {
             let body = Data(buffer[(base + 9)..<(base + 9 + compressedLength)])
             buffer.removeFirst(9 + compressedLength)
 
+            // Not a frame: the tablet telling us it rotated. It rides the same
+            // header so it stays in order with the pixels around it.
+            if (flags & Self.flagOrientation) != 0 {
+                if let code = body.first { onOrientation?(code) }
+                continue
+            }
+
             do {
                 try store.apply(
-                    body: body, compressed: (flags & 1) != 0, rawLength: rawLength)
+                    body: body, compressed: (flags & Self.flagLZ4) != 0, rawLength: rawLength)
             } catch {
                 onError?(error)
                 return
