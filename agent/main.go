@@ -182,16 +182,70 @@ func serve(fb *Framebuffer, addr string, maxFPS float64, grace, idlePoll, client
 }
 
 // lockedWriter serialises the capture loop's frames against the orientation
-// watcher's messages.
+// watcher's and the heartbeat's messages, and remembers when the client last
+// heard anything at all.
 type lockedWriter struct {
-	mu sync.Mutex
-	w  io.Writer
+	mu   sync.Mutex
+	w    io.Writer
+	last time.Time
+}
+
+func newLockedWriter(w io.Writer) *lockedWriter {
+	return &lockedWriter{w: w, last: time.Now()}
 }
 
 func (l *lockedWriter) Write(p []byte) (int, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	l.last = time.Now()
 	return l.w.Write(p)
+}
+
+// sinceLastWrite is how long the socket has been quiet.
+func (l *lockedWriter) sinceLastWrite() time.Duration {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return time.Since(l.last)
+}
+
+// heartbeatInterval is how long the client may go without hearing from us
+// before it is entitled to assume the link is wedged. The Mac app's stall
+// watchdog is set to several times this.
+const heartbeatInterval = 2 * time.Second
+
+// emptyFrame is a frame body carrying zero tiles: flags 0, then a two-byte
+// payload, stored uncompressed, holding a tile count of zero. Eleven bytes
+// that say nothing except "still here".
+var emptyFrame = []byte{0, 2, 0, 0, 0, 2, 0, 0, 0, 0, 0}
+
+// beat keeps the connection audible while the capture loop is quiet.
+//
+// It has to be its own goroutine rather than a check inside the loop: at a slow
+// capture rate the loop only comes round every few seconds — every ten, at the
+// bottom of the ladder — and a heartbeat that can only be sent on the way past
+// is no faster than the thing it is meant to be independent of. That is exactly
+// how a working stream at one frame per ten seconds looked to the client like a
+// hung one, and got itself reconnected every few seconds.
+func beat(out *lockedWriter, stop, done <-chan struct{}) {
+	// Tick faster than the interval so a beat is never a full period late.
+	ticker := time.NewTicker(heartbeatInterval / 2)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			if out.sinceLastWrite() < heartbeatInterval {
+				continue
+			}
+			if _, err := out.Write(emptyFrame); err != nil {
+				vlogf("heartbeat write: %v", err)
+				return
+			}
+		case <-stop:
+			return
+		case <-done:
+			return
+		}
+	}
 }
 
 // writeHello sends the one-time stream header describing the geometry.
@@ -226,12 +280,18 @@ func streamTo(
 	// Rotations arrive on the watcher's own goroutine, so every write to the
 	// socket has to go through one lock or two messages could interleave and
 	// leave the client parsing garbage.
-	out := &lockedWriter{w: conn}
+	out := newLockedWriter(conn)
 
 	if err := writeHello(out, fb.Layout); err != nil {
 		logf("write hello: %v", err)
 		return
 	}
+
+	// Started only once the hello is on the wire, so a heartbeat can never
+	// overtake the header that tells the client how to read it.
+	stopBeat := make(chan struct{})
+	defer close(stopBeat)
+	go beat(out, stopBeat, done)
 
 	orientation.Attach(func(value uint8) {
 		if _, err := out.Write(orientationMessage(value)); err != nil {
@@ -250,7 +310,6 @@ func streamTo(
 	frame := make([]byte, fb.Layout.SizeBytes())
 
 	lastActivity := time.Now()
-	lastSend := time.Now()
 
 	// How long to wait between safety looks while idle. It starts short and
 	// doubles, because someone who just stopped writing is likely to start
@@ -297,14 +356,15 @@ func streamTo(
 
 		body, tiles := enc.Encode(frame)
 
-		// Send whenever something changed, plus a periodic heartbeat so the
-		// client can tell the difference between "idle" and "hung".
-		if tiles > 0 || time.Since(lastSend) > 2*time.Second {
+		// Send only what changed. Telling the client we are still alive is the
+		// heartbeat's job, and deliberately not this loop's: it runs at
+		// whatever rate the user asked for, which can be far slower than
+		// liveness needs to be reported.
+		if tiles > 0 {
 			if _, err := out.Write(body); err != nil {
 				vlogf("write: %v", err)
 				return
 			}
-			lastSend = time.Now()
 			statBytes += int64(len(body))
 		}
 

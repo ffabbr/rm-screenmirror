@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 import Network
 
@@ -28,12 +29,30 @@ final class FrameStore {
         pending.removeAll()
     }
 
-    func apply(body: Data, compressed: Bool, rawLength: Int) throws {
+    /// Returns how many rectangles the frame carried, so the caller can tell a
+    /// real frame from the tablet's empty keep-alive.
+    @discardableResult
+    func apply(body: Data, compressed: Bool, rawLength: Int) throws -> Int {
         lock.lock()
         defer { lock.unlock() }
-        guard let decoder else { return }
+        guard let decoder else { return 0 }
         let rects = try decoder.decode(body: body, compressed: compressed, rawLength: rawLength)
         pending.append(contentsOf: rects)
+        return rects.count
+    }
+
+    /// A still of the screen as it stands, at the tablet's full resolution, or
+    /// nil before the first frame has arrived.
+    ///
+    /// Taken under the same lock as decoding, so it can never catch a frame
+    /// half-written.
+    func snapshot() -> CGImage? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let decoder else { return nil }
+        return Screenshot.image(
+            fromBGRA: decoder.pixels, bytesPerRow: decoder.bytesPerRow,
+            width: decoder.info.width, height: decoder.info.height)
     }
 
     /// Hands the renderer everything that changed since the last call.
@@ -256,13 +275,21 @@ final class StreamClient: @unchecked Sendable {
                 continue
             }
 
+            let rects: Int
             do {
-                try store.apply(
+                rects = try store.apply(
                     body: body, compressed: (flags & Self.flagLZ4) != 0, rawLength: rawLength)
             } catch {
                 onError?(error)
                 return
             }
+
+            // An empty frame is the tablet's keep-alive, not a picture. It has
+            // already counted as activity above, which is its whole purpose;
+            // beyond that it must not drive a redraw or inflate the frame rate
+            // the toolbar reports — at a slow capture rate the keep-alives far
+            // outnumber the frames.
+            guard rects > 0 else { continue }
 
             frameCount += 1
             onFrame?()

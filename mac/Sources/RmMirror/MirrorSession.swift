@@ -300,9 +300,9 @@ final class MirrorSession {
 
     /// Restarts the session if a live stream goes quiet.
     ///
-    /// The agent sends something at least every two seconds even when the
-    /// screen is unchanged, so a long silence means the link is wedged rather
-    /// than idle — and a cable pulled mid-stream does not reliably surface as a
+    /// The agent heartbeats every two seconds whatever the capture rate — the
+    /// beat comes from its own timer, not from the capture loop — so a long
+    /// silence means the link is wedged rather than idle or merely slow — and a cable pulled mid-stream does not reliably surface as a
     /// socket error, it can just stop delivering. Only meaningful while the
     /// window is visible, since a hidden window pauses the agent outright.
     private func startWatchdog(for client: StreamClient) {

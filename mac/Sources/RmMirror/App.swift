@@ -52,6 +52,11 @@ struct MirrorWindow: View {
     @State private var isWideEnoughForRateSlider = true
     @State private var optionIsDown = false
     @State private var modifierMonitor: Any?
+    @State private var keyMonitor: Any?
+    /// Drives the brief "Copied" confirmation, which is the only sign a
+    /// keystroke that puts something on the pasteboard did anything at all.
+    @State private var showCopied = false
+    @State private var copiedFlashTask: Task<Void, Never>?
 
     /// Window width below which the rate slider is dropped from the toolbar.
     /// Measured: at 480pt the title, slider and buttons no longer fit and
@@ -68,6 +73,7 @@ struct MirrorWindow: View {
     var body: some View {
         MetalMirrorView(session: session, rotationSteps: rotationSteps)
             .overlay { statusOverlay }
+            .overlay(alignment: .bottom) { copiedConfirmation }
             // Minimised, hidden, fully covered, or on another Space: in all of
             // those the tablet should stop working for us. Occlusion state
             // alone misses app-level hiding, so watch each route explicitly.
@@ -84,10 +90,19 @@ struct MirrorWindow: View {
                     optionIsDown = event.modifierFlags.contains(.option)
                     return event
                 }
+                keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+                    guard isCopyKey(event) else { return event }
+                    copyScreen()
+                    // Swallowed, so an unhandled keystroke doesn't beep.
+                    return nil
+                }
             }
             .onDisappear {
                 if let modifierMonitor { NSEvent.removeMonitor(modifierMonitor) }
                 modifierMonitor = nil
+                if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
+                keyMonitor = nil
+                copiedFlashTask?.cancel()
             }
             .onReceive(NotificationCenter.default.publisher(
                 for: NSApplication.didResignActiveNotification)
@@ -167,6 +182,55 @@ struct MirrorWindow: View {
                     }
                 }
             }
+    }
+
+    /// Whether an event is the "copy the screen" keystroke.
+    ///
+    /// Plain C, because with nothing here to type into there is no reason to
+    /// make the user reach for a modifier — and ⌘C too, since that is what a
+    /// hand reaches for anyway. Anything else held down is somebody else's
+    /// shortcut and is passed straight through.
+    private func isCopyKey(_ event: NSEvent) -> Bool {
+        guard event.window?.isMirrorWindow == true else { return false }
+        guard event.charactersIgnoringModifiers?.lowercased() == "c" else { return false }
+        return event.modifierFlags.isDisjoint(with: [.option, .control, .shift])
+    }
+
+    /// Puts the mirrored screen on the pasteboard, turned the way the window is
+    /// showing it — a screenshot should match what you were looking at.
+    private func copyScreen() {
+        guard let image = session.store.snapshot(),
+            let rotated = Screenshot.rotatedClockwise(image, steps: rotationSteps),
+            Screenshot.copyToPasteboard(rotated)
+        else {
+            // Nothing to copy yet: the stream hasn't produced a frame.
+            NSSound.beep()
+            return
+        }
+
+        copiedFlashTask?.cancel()
+        withAnimation(.easeOut(duration: 0.12)) { showCopied = true }
+        copiedFlashTask = Task {
+            try? await Task.sleep(for: .seconds(0.9))
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeIn(duration: 0.25)) { showCopied = false }
+        }
+    }
+
+    @ViewBuilder
+    private var copiedConfirmation: some View {
+        if showCopied {
+            Text("Copied")
+                .font(.callout)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 7)
+                .background(.regularMaterial, in: Capsule())
+                .padding(.bottom, 28)
+                .transition(.opacity)
+                // Purely a readout; it must never take the click that was
+                // meant for the mirror underneath it.
+                .allowsHitTesting(false)
+        }
     }
 
     /// Every notification that can change whether the mirror is on screen.

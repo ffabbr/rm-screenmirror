@@ -58,6 +58,16 @@ The toolbar button turns the mirror on top of whatever the tablet reports, so
 it always wins, and the correction survives the next rotation. Hold **⌥** to
 turn the other way. **⌃⌥F** toggles full screen, alongside the system's ⌃⌘F.
 
+## Copying the screen
+
+**C** — or ⌘C — puts the tablet's screen on the clipboard, as PNG and TIFF.
+There is nothing to type into here, so the bare letter is the shortcut.
+
+The image is built from the decoded pixels, not grabbed from the window: it is
+the full 1404 × 1872 whatever size the window happens to be, without the
+letterboxing around it. It is turned the way the window is showing it, so a
+screenshot matches what you were looking at.
+
 ## Losing the cable
 
 Unplugging is not an error, and neither is a tablet that is still booting: the
@@ -73,7 +83,10 @@ reconnects on its own. Three things are worth knowing if you touch this code:
   never confused and the check cannot block.
 - A pulled cable does not reliably surface as a socket error; the stream can
   just go quiet. The agent heartbeats every 2 s so silence is distinguishable
-  from an idle screen.
+  from an idle screen. That beat comes from its own timer, deliberately not from
+  the capture loop: at the slow end of the rate ladder the loop only comes round
+  every ten seconds, and a heartbeat carried by it would arrive too late to tell
+  a working stream from a wedged one.
 
 ## How it works
 
