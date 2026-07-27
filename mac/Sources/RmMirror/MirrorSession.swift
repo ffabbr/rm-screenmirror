@@ -85,6 +85,25 @@ final class MirrorSession {
 
     let store = FrameStore()
 
+    /// Gets one fresh look at the tablet while capture is paused, and puts the
+    /// pause back afterwards.
+    ///
+    /// A hidden window stops the tablet capturing altogether, which means the
+    /// last decoded frame can be minutes old — fine for a window nobody is
+    /// looking at, wrong for a screenshot taken from another app. Resuming
+    /// makes the agent read the framebuffer immediately: it is blocked at the
+    /// top of its loop rather than sleeping out the capture interval, so this
+    /// waits for a round trip and a frame's work — about 60 ms of tablet — and
+    /// not for one period of a rate that may be ten seconds long.
+    func refreshWhilePaused() async {
+        guard !isWindowVisible, state == .streaming, let client else { return }
+        client.setWatching(true)
+        try? await Task.sleep(for: .milliseconds(500))
+        // Read the flag again rather than assuming: the window may have come
+        // back while we were waiting.
+        client.setWatching(isWindowVisible)
+    }
+
     private let device = DeviceConnection()
     private var agent: DeviceConnection.AgentProcess?
     private var client: StreamClient?

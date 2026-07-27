@@ -53,6 +53,7 @@ struct MirrorWindow: View {
     @State private var optionIsDown = false
     @State private var modifierMonitor: Any?
     @State private var keyMonitor: Any?
+    @State private var globalHotKey: GlobalHotKey?
     /// Drives the brief "Copied" confirmation, which is the only sign a
     /// keystroke that puts something on the pasteboard did anything at all.
     @State private var showCopied = false
@@ -96,12 +97,22 @@ struct MirrorWindow: View {
                     // Swallowed, so an unhandled keystroke doesn't beep.
                     return nil
                 }
+                // The same thing from anywhere, for a hand that is in another
+                // app. Four modifiers because a combination this deep is one
+                // nothing else claims — and it is what a single "hyper" key
+                // sends.
+                globalHotKey = GlobalHotKey(
+                    keyCode: GlobalHotKey.keyC, modifiers: GlobalHotKey.hyper
+                ) { copyScreen() }
             }
             .onDisappear {
                 if let modifierMonitor { NSEvent.removeMonitor(modifierMonitor) }
                 modifierMonitor = nil
                 if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
                 keyMonitor = nil
+                // Deregisters the shortcut, handing the combination back to
+                // whoever wants it next.
+                globalHotKey = nil
                 copiedFlashTask?.cancel()
             }
             .onReceive(NotificationCenter.default.publisher(
@@ -199,6 +210,15 @@ struct MirrorWindow: View {
     /// Puts the mirrored screen on the pasteboard, turned the way the window is
     /// showing it — a screenshot should match what you were looking at.
     private func copyScreen() {
+        Task {
+            // No-op unless the mirror is hidden, in which case the tablet has
+            // stopped capturing and the last frame may be stale.
+            await session.refreshWhilePaused()
+            copyCurrentFrame()
+        }
+    }
+
+    private func copyCurrentFrame() {
         guard let image = session.store.snapshot(),
             let rotated = Screenshot.rotatedClockwise(image, steps: rotationSteps),
             Screenshot.copyToPasteboard(rotated)

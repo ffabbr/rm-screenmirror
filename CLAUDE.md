@@ -57,7 +57,19 @@ Things that will waste your time otherwise:
 Driving the app itself with System Events needs a real bundle — an executable
 run straight out of `.build` cannot be activated. Build one with
 `SKIP_DMG=1 packaging/package.sh`, `open` it, and *verify it is frontmost before
-sending keystrokes*, or they land in whatever app actually has focus.
+sending keystrokes*, or they land in whatever app actually has focus. The global
+shortcut is the exception, and testing it means deliberately focusing something
+else first:
+
+```sh
+osascript -e 'tell application "System Events" to keystroke "c" \
+    using {shift down, control down, option down, command down}'
+osascript -e 'clipboard info'   # PNG + TIFF means it worked
+```
+
+Run the executable inside the bundle directly (rather than `open`) when you want
+its stderr: the agent's own log arrives there, which is how you can see capture
+pause and resume.
 
 ## Invariants worth not breaking
 
@@ -73,6 +85,13 @@ sending keystrokes*, or they land in whatever app actually has focus.
   Wi-Fi. The tablet cannot encrypt at any useful rate.
 - **The wire format is versioned.** `protocolVersion` in `agent/main.go` and the
   check in `StreamInfo.init` must agree; bump it on any incompatible change.
+- **The global shortcut asks for no permissions.** ⇧⌃⌥⌘C is a Carbon hot key
+  (`GlobalHotKey.swift`). `NSEvent.addGlobalMonitorForEvents` would need
+  Accessibility permission before the app worked at all, and could not stop the
+  keystroke also reaching the app in front. Keep Carbon confined to that file.
+- **A hidden window means a stale frame.** Hiding the mirror pauses capture on
+  the tablet, so anything that reads `store` from outside the render path has to
+  go through `refreshWhilePaused()` first.
 - **Do not add Swift dependencies.** LZ4 is decoded by Apple's Compression
   framework (`COMPRESSION_LZ4_RAW`) and the shader is compiled from a string at
   runtime, both deliberately, so the app has no third-party code.

@@ -63,6 +63,18 @@ turn the other way. **⌃⌥F** toggles full screen, alongside the system's ⌃�
 **C** — or ⌘C — puts the tablet's screen on the clipboard, as PNG and TIFF.
 There is nothing to type into here, so the bare letter is the shortcut.
 
+**⇧⌃⌥⌘C** does the same from anywhere, without bringing the app forward: the
+combination is deep enough that nothing else on the system claims it, and it is
+what a single remapped "hyper" key sends. It is a Carbon hot key rather than a
+global event monitor, so it needs no Accessibility permission and the keystroke
+does not also reach whatever you were typing into.
+
+A hidden mirror has told the tablet to stop capturing, so its last frame can be
+minutes old. Copying from a hidden window therefore resumes capture, waits for
+one look, and pauses again — about half a second, not one period of the update
+rate: the agent is blocked at the top of its loop rather than sleeping, so it
+reads the framebuffer the moment it is told to.
+
 The image is built from the decoded pixels, not grabbed from the window: it is
 the full 1404 × 1872 whatever size the window happens to be, without the
 letterboxing around it. It is turned the way the window is showing it, so a
