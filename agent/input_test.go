@@ -30,7 +30,7 @@ func feed(t *testing.T, isPen bool, events ...[]byte) bool {
 	}
 	defer r.Close()
 
-	watcher := &ActivityWatcher{pulse: make(chan struct{}, 1)}
+	watcher := newActivityWatcher()
 	go watcher.watch(r, isPen)
 
 	go func() {
@@ -98,5 +98,57 @@ func TestTouchIsActivity(t *testing.T) {
 func TestSyncAloneIsNotActivity(t *testing.T) {
 	if feed(t, false, event(evSyn, 0, 0)) {
 		t.Error("a bare SYN separator was treated as activity")
+	}
+}
+
+func TestPenHoverIsTracked(t *testing.T) {
+	// Hover is not activity, but it is exactly what the pointer follows.
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+
+	watcher := newActivityWatcher()
+	go watcher.watch(r, true)
+	for _, e := range [][]byte{
+		event(evKey, btnToolPen, 1),
+		event(evAbs, absX, 8000),
+		event(evAbs, absY, 3000),
+		event(evAbs, absPressure, 0),
+		event(evSyn, 0, 0),
+	} {
+		w.Write(e)
+	}
+	defer w.Close()
+
+	select {
+	case <-watcher.pen.pulse:
+	case <-time.After(time.Second):
+		t.Fatal("pen hover produced no pointer update")
+	}
+	want := penSample{x: 8000, y: 3000, inRange: true}
+	if got := watcher.pen.latest(); got != want {
+		t.Errorf("pen = %+v, want %+v", got, want)
+	}
+}
+
+func TestPenMapsOntoPortraitScreen(t *testing.T) {
+	pen := newPenTracker()
+	cases := []struct {
+		raw  penSample
+		x, y uint16
+	}{
+		// Digitizer Y runs left to right across the screen, X bottom to top.
+		{penSample{x: defaultPenXMax, y: 0}, 0, 0},
+		{penSample{x: defaultPenXMax, y: defaultPenYMax}, 1403, 0},
+		{penSample{x: 0, y: 0}, 0, 1871},
+		{penSample{x: defaultPenXMax / 2, y: defaultPenYMax / 2}, 701, 936},
+	}
+	for _, c := range cases {
+		x, y := pen.toScreen(c.raw, layoutNew)
+		if x != c.x || y != c.y {
+			t.Errorf("toScreen(%+v) = %d,%d, want %d,%d", c.raw, x, y, c.x, c.y)
+		}
 	}
 }

@@ -27,7 +27,7 @@ struct StreamInfo {
         guard bytes[0] == 0x52, bytes[1] == 0x4D, bytes[2] == 0x46, bytes[3] == 0x42 else {
             return nil  // not "RMFB"
         }
-        guard bytes[4] == 1 else { return nil }  // protocol version
+        guard bytes[4] == 2 else { return nil }  // protocol version
         guard let format = PixelFormat(rawValue: bytes[5]) else { return nil }
 
         func u32(_ offset: Int) -> Int {

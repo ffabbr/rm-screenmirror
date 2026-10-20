@@ -49,6 +49,7 @@ struct MirrorWindow: View {
     @State private var manualTurns = 0
     @State private var alwaysOnTop = false
     @AppStorage(ToolbarRatePreference.key) private var wantsRateSlider = true
+    @AppStorage("showsPenPointer") private var showsPointer = true
     @State private var isWideEnoughForRateSlider = true
     @State private var optionIsDown = false
     @State private var modifierMonitor: Any?
@@ -62,8 +63,9 @@ struct MirrorWindow: View {
     /// Window width below which the rate slider is dropped from the toolbar.
     /// Measured: at 480pt the title, slider and buttons no longer fit and
     /// AppKit collapses the lot behind an overflow chevron, which is worse
-    /// than not offering the slider at all.
-    private static let rateSliderMinimumWidth: CGFloat = 500
+    /// than not offering the slider at all. That was with two buttons; the
+    /// pointer toggle adds one more button's width.
+    private static let rateSliderMinimumWidth: CGFloat = 540
 
     /// What the mirror is actually drawn at: the tablet's own orientation,
     /// plus the user's turns.
@@ -72,7 +74,8 @@ struct MirrorWindow: View {
     }
 
     var body: some View {
-        MetalMirrorView(session: session, rotationSteps: rotationSteps)
+        MetalMirrorView(
+            session: session, rotationSteps: rotationSteps, showsPointer: showsPointer)
             .overlay { statusOverlay }
             .overlay(alignment: .bottom) { copiedConfirmation }
             // Minimised, hidden, fully covered, or on another Space: in all of
@@ -167,6 +170,14 @@ struct MirrorWindow: View {
                 }
 
                 ToolbarItemGroup {
+                    // Hidden here only: the agent keeps forwarding the pen,
+                    // which costs it no captures, so switching back on shows
+                    // the dot at once rather than at the next movement.
+                    Toggle(isOn: $showsPointer) {
+                        Label("Pointer", systemImage: "laser.burst")
+                    }
+                    .help(showsPointer ? "Hide the pen pointer" : "Show the pen pointer")
+
                     // Holding Option flips the button to its opposite, the way
                     // Option does throughout the system. `& 3` on +3 is the
                     // same as -1 without going negative.
@@ -342,6 +353,7 @@ struct OverlayCard<Content: View>: View {
 struct MetalMirrorView: NSViewRepresentable {
     let session: MirrorSession
     let rotationSteps: Int
+    let showsPointer: Bool
 
     func makeCoordinator() -> MirrorRenderer? {
         MirrorRenderer(store: session.store)
@@ -359,6 +371,9 @@ struct MetalMirrorView: NSViewRepresentable {
         // frames a second, and often none at all.
         view.isPaused = true
         view.enableSetNeedsDisplay = true
+        // Only used while the pen pointer is settling, when it runs unpaused;
+        // asking for 120 lets ProMotion displays use it.
+        view.preferredFramesPerSecond = 120
 
         session.onFrame = { [weak view] in
             view?.needsDisplay = true
@@ -368,6 +383,7 @@ struct MetalMirrorView: NSViewRepresentable {
 
     func updateNSView(_ view: MTKView, context: Context) {
         context.coordinator?.rotationSteps = rotationSteps
+        context.coordinator?.showsPointer = showsPointer
         view.needsDisplay = true
     }
 }

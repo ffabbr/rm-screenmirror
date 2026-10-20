@@ -19,7 +19,17 @@ const inputEventSize = 16
 
 const (
 	evSyn = 0
+	evKey = 1
 	evAbs = 3
+
+	absX = 0
+	absY = 1
+
+	// BTN_TOOL_PEN and BTN_TOOL_RUBBER go to 1 when the tip or the eraser
+	// comes into the digitizer's range, about a centimetre above the glass,
+	// and back to 0 when it leaves. That is the hover the pointer follows.
+	btnToolPen    = 0x140
+	btnToolRubber = 0x141
 
 	// ABS_PRESSURE. The digitizer reports the pen while it hovers, so
 	// pressure is what distinguishes drawing from merely being nearby.
@@ -46,6 +56,7 @@ var watchedDevices = []inputDevice{
 // ActivityWatcher reports when the user touches the tablet.
 type ActivityWatcher struct {
 	pulse chan struct{}
+	pen   penTracker
 	files []*os.File
 	once  sync.Once
 	// seen counts interactions, so -v can confirm the input devices are
@@ -60,17 +71,24 @@ func (w *ActivityWatcher) Seen() int64 { return w.seen.Load() }
 // even if some devices cannot be opened; check Available to find out whether
 // any are being watched.
 func WatchActivity() *ActivityWatcher {
-	w := &ActivityWatcher{pulse: make(chan struct{}, 1)}
+	w := newActivityWatcher()
 	for _, device := range watchedDevices {
 		f, err := os.Open(device.path)
 		if err != nil {
 			logf("cannot watch %s (%v); falling back to polling for it", device.path, err)
 			continue
 		}
+		if device.isPen {
+			w.pen.readRanges(f)
+		}
 		w.files = append(w.files, f)
 		go w.watch(f, device.isPen)
 	}
 	return w
+}
+
+func newActivityWatcher() *ActivityWatcher {
+	return &ActivityWatcher{pulse: make(chan struct{}, 1), pen: newPenTracker()}
 }
 
 // Available reports whether at least one input device is being watched.
@@ -99,6 +117,10 @@ func (w *ActivityWatcher) signal() {
 func (w *ActivityWatcher) watch(f *os.File, isPen bool) {
 	buf := make([]byte, inputEventSize*64)
 	var pressure int32
+	// The pen's state as of the events read so far. It is published only on
+	// SYN, which is where the kernel says a report is complete, so a reader
+	// never sees a new X paired with the previous report's Y.
+	var pen penSample
 
 	for {
 		n, err := f.Read(buf)
@@ -112,10 +134,23 @@ func (w *ActivityWatcher) watch(f *os.File, isPen bool) {
 			code := binary.LittleEndian.Uint16(buf[off+10:])
 			value := int32(binary.LittleEndian.Uint32(buf[off+12:]))
 
-			if isPen && typ == evAbs && code == absPressure {
-				pressure = value
+			if isPen {
+				switch {
+				case typ == evAbs && code == absPressure:
+					pressure = value
+				case typ == evAbs && code == absX:
+					pen.x = value
+				case typ == evAbs && code == absY:
+					pen.y = value
+				case typ == evKey && (code == btnToolPen || code == btnToolRubber):
+					pen.inRange = value != 0
+				}
 			}
 			if typ == evSyn {
+				if isPen {
+					pen.touching = pressure > penPressureThreshold
+					w.pen.publish(pen)
+				}
 				continue // frame separator, not an interaction
 			}
 			if isPen && pressure <= penPressureThreshold {

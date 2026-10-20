@@ -295,6 +295,11 @@ final class MirrorSession {
         client.onFrame = { [weak self] in
             Task { @MainActor in self?.onFrame?() }
         }
+        // The pointer is drawn by the same renderer as the pixels, so moving
+        // it is just another repaint.
+        client.onPen = { [weak self] in
+            Task { @MainActor in self?.onFrame?() }
+        }
         client.onStats = { [weak self] stats in
             Task { @MainActor in self?.stats = stats }
         }

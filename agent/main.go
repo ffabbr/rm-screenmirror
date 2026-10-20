@@ -17,7 +17,7 @@ import (
 )
 
 // protocolVersion is bumped whenever the wire format changes incompatibly.
-const protocolVersion = 1
+const protocolVersion = 2
 
 var verbose bool
 
@@ -288,7 +288,8 @@ func streamTo(
 	}
 
 	// Started only once the hello is on the wire, so a heartbeat can never
-	// overtake the header that tells the client how to read it.
+	// overtake the header that tells the client how to read it. Closing
+	// stopBeat also stops the pen pointer.
 	stopBeat := make(chan struct{})
 	defer close(stopBeat)
 	go beat(out, stopBeat, done)
@@ -304,6 +305,8 @@ func streamTo(
 	// settings slider does not have to restart the agent.
 	ctl := newControlState(time.Duration(float64(time.Second) / maxFPS))
 	go readControl(conn, ctl, done)
+
+	go streamPen(out, &watcher.pen, fb.Layout, ctl, stopBeat, done)
 
 	enc := NewEncoder(fb.Layout)
 	enc.Invalidate() // a new client needs a complete picture to start from

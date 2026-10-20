@@ -2,6 +2,15 @@ import CoreGraphics
 import Foundation
 import Network
 
+/// Where the pen is, in framebuffer pixels, while it is near enough the glass
+/// for the digitizer to see it.
+struct PenPointer: Equatable {
+    var x: Int
+    var y: Int
+    /// On the glass rather than hovering above it.
+    var touching: Bool
+}
+
 /// Shared frame state between the network thread and the renderer.
 ///
 /// The decoder writes pixels and accumulates dirty rectangles; the renderer
@@ -12,6 +21,25 @@ final class FrameStore {
     private var pending: [DirtyRect] = []
 
     private(set) var decoder: FrameDecoder?
+
+    /// Kept under a lock of its own: the frame lock is held across a whole
+    /// decode, and the pointer should not have to queue behind one.
+    private let penLock = NSLock()
+    private var penPointer: PenPointer?
+
+    /// nil while the pen is out of range.
+    var pen: PenPointer? {
+        get {
+            penLock.lock()
+            defer { penLock.unlock() }
+            return penPointer
+        }
+        set {
+            penLock.lock()
+            defer { penLock.unlock() }
+            penPointer = newValue
+        }
+    }
 
     var info: StreamInfo? { decoder?.info }
 
@@ -27,6 +55,7 @@ final class FrameStore {
         defer { lock.unlock() }
         decoder = nil
         pending.removeAll()
+        pen = nil
     }
 
     /// Returns how many rectangles the frame carried, so the caller can tell a
@@ -83,6 +112,7 @@ final class StreamClient: @unchecked Sendable {
     var onReady: (@Sendable (StreamInfo) -> Void)?
     var onOrientation: (@Sendable (UInt8) -> Void)?
     var onFrame: (@Sendable () -> Void)?
+    var onPen: (@Sendable () -> Void)?
     var onStats: (@Sendable (StreamStats) -> Void)?
     var onError: (@Sendable (Error) -> Void)?
 
@@ -116,6 +146,7 @@ final class StreamClient: @unchecked Sendable {
     /// Frame header flag bits, matching the agent's.
     private static let flagLZ4: UInt8 = 1 << 0
     private static let flagOrientation: UInt8 = 1 << 1
+    private static let flagPen: UInt8 = 1 << 2
 
     /// NWConnection retries a refused endpoint indefinitely, sitting in
     /// `.waiting` without ever reporting an error. If the agent died before it
@@ -272,6 +303,22 @@ final class StreamClient: @unchecked Sendable {
             // header so it stays in order with the pixels around it.
             if (flags & Self.flagOrientation) != 0 {
                 if let code = body.first { onOrientation?(code) }
+                continue
+            }
+
+            // Nor is this: where the pen is hovering. State byte, then x and y
+            // as u16 — state 0 means it has left the digitizer's range.
+            if (flags & Self.flagPen) != 0 {
+                let bytes = [UInt8](body)
+                guard bytes.count >= 5 else { continue }
+                store.pen =
+                    bytes[0] == 0
+                    ? nil
+                    : PenPointer(
+                        x: Int(UInt16(bytes[1]) | UInt16(bytes[2]) << 8),
+                        y: Int(UInt16(bytes[3]) | UInt16(bytes[4]) << 8),
+                        touching: bytes[0] == 2)
+                onPen?()
                 continue
             }
 

@@ -25,6 +25,8 @@ const (
 	// stream a single ordered sequence, so a rotation can never be applied
 	// out of step with the frames around it.
 	flagOrientation uint8 = 1 << 1
+	// Not pixels either: where the pen is hovering. See penMessage.
+	flagPen uint8 = 1 << 2
 )
 
 // orientationMessage builds the out-of-band frame announcing a rotation.
