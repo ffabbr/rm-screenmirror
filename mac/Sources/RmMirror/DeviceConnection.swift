@@ -81,7 +81,9 @@ final class DeviceConnection: @unchecked Sendable {
             "-o", "HostKeyAlgorithms=+ssh-rsa",
             "-o", "PubkeyAcceptedAlgorithms=+ssh-rsa",
             "-o", "StrictHostKeyChecking=accept-new",
-            "-o", "UserKnownHostsFile=\(Self.knownHostsPath)",
+            // Quoted: ssh splits this option on whitespace, and an unquoted
+            // "Application Support" made it write to ~/Library/Application.
+            "-o", "UserKnownHostsFile=\"\(Self.knownHostsPath)\"",
             "-o", "ConnectTimeout=8",
             "-o", "BatchMode=yes",
         ]
@@ -100,7 +102,9 @@ final class DeviceConnection: @unchecked Sendable {
 
     /// Runs one command on the tablet and waits for it to finish.
     @discardableResult
-    private func run(_ remoteCommand: String, stdin input: Data? = nil) throws -> String {
+    private func run(
+        _ remoteCommand: String, stdin input: Data? = nil, retrying: Bool = false
+    ) throws -> String {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
         process.arguments = sshOptions + ["root@\(Self.host)", remoteCommand]
@@ -131,6 +135,13 @@ final class DeviceConnection: @unchecked Sendable {
 
         guard process.terminationStatus == 0 else {
             let message = String(decoding: stderr, as: UTF8.self)
+            // A tablet OS update regenerates the dropbear host keys. The only
+            // way to reach 10.11.99.1 is the USB cable, so forget the old key
+            // and trust the new one, as accept-new would have on first contact.
+            if !retrying, message.contains("REMOTE HOST IDENTIFICATION HAS CHANGED") {
+                try? FileManager.default.removeItem(atPath: Self.knownHostsPath)
+                return try run(remoteCommand, stdin: input, retrying: true)
+            }
             if message.contains("Permission denied") || message.contains("publickey") {
                 throw ConnectionError.authenticationFailed
             }

@@ -24,7 +24,7 @@ overwritten by `build.sh`.
 ```sh
 ./build.sh                          # both halves, debug
 go vet -C agent ./... && go test -C agent ./...
-swift build --package-path mac      # app only, when the agent is untouched
+swift build --package-path mac      # app only, when the agent is untouched (see build.sh for SDK_FLAGS)
 SKIP_DMG=1 packaging/package.sh 1.5.0   # a real .app bundle, no DMG
 ```
 

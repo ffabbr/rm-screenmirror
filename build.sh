@@ -18,7 +18,14 @@ mkdir -p mac/Sources/RmMirror/Resources
 cp build/rm-agent mac/Sources/RmMirror/Resources/rm-agent
 
 echo "==> Building macOS app ($CONFIG)"
-swift build --package-path mac -c "$CONFIG"
+# SwiftPM's default build engine links through `clang --sysroot`, which leaves
+# the SDK version in LC_BUILD_VERSION at the deployment target (14.0). AppKit
+# reads that field to decide which look an app was written for, so the app got
+# the macOS 14 appearance on newer systems. -isysroot makes the linker record
+# the real SDK.
+SDK_FLAGS=(-Xswiftc -Xclang-linker -Xswiftc -isysroot
+           -Xswiftc -Xclang-linker -Xswiftc "$(xcrun --show-sdk-path)")
+swift build --package-path mac -c "$CONFIG" "${SDK_FLAGS[@]}"
 
 BIN="$(swift build --package-path mac -c "$CONFIG" --show-bin-path)"
 echo "==> Built $BIN/RmMirror"
