@@ -69,6 +69,24 @@ final class FrameDecoder {
     private var scratch: UnsafeMutablePointer<UInt8>
     private var scratchCapacity: Int
 
+    /// Maps framebuffer gray to the gray an LCD should show for it.
+    ///
+    /// The panel does not render gray linearly: templates draw their grid in
+    /// 0xC0, one pixel wide, and on the e-ink that reads as a faint hairline,
+    /// as it does in the tablet's own exports. Shown as-is on an LCD it is a
+    /// strong mid-gray rule. So the upper half is bent toward white, 0xC0
+    /// landing on 0xE0, while everything at or below 0x80 — ink, and the gray
+    /// pen — passes through unchanged. The curve is 1 − (1 − t)², whose slope
+    /// is 2 at the knee and 0 at white, so it is monotonic and paper stays
+    /// paper.
+    private static let toneCurve: [UInt8] = (0...255).map { v in
+        let knee = 128.0
+        guard Double(v) > knee else { return UInt8(v) }
+        let t = (Double(v) - knee) / (255 - knee)
+        let lifted = 1 - (1 - t) * (1 - t)
+        return UInt8((knee + lifted * (255 - knee)).rounded())
+    }
+
     init(info: StreamInfo) {
         self.info = info
         self.bytesPerRow = info.width * 4
@@ -171,27 +189,40 @@ final class FrameDecoder {
         source: UnsafeMutablePointer<UInt8>, x0: Int, y0: Int, w: Int, h: Int,
         sourceBytesPerPixel: Int
     ) {
-        for row in 0..<h {
-            let src = source + row * w * sourceBytesPerPixel
-            let dst = pixels + (y0 + row) * bytesPerRow + x0 * 4
-            if sourceBytesPerPixel == 1 {
-                // Grayscale: one byte splats across B, G and R.
-                for col in 0..<w {
-                    let v = src[col]
-                    let d = dst + col * 4
-                    d[0] = v
-                    d[1] = v
-                    d[2] = v
-                    d[3] = 0xFF
-                }
-            } else {
-                for col in 0..<w {
-                    let s = src + col * 3
-                    let d = dst + col * 4
-                    d[0] = s[0]
-                    d[1] = s[1]
-                    d[2] = s[2]
-                    d[3] = 0xFF
+        Self.toneCurve.withUnsafeBufferPointer { curve in
+            for row in 0..<h {
+                let src = source + row * w * sourceBytesPerPixel
+                let dst = pixels + (y0 + row) * bytesPerRow + x0 * 4
+                if sourceBytesPerPixel == 1 {
+                    // Grayscale: one byte splats across B, G and R.
+                    for col in 0..<w {
+                        let v = curve[Int(src[col])]
+                        let d = dst + col * 4
+                        d[0] = v
+                        d[1] = v
+                        d[2] = v
+                        d[3] = 0xFF
+                    }
+                } else {
+                    // Only neutral pixels take the curve. A tile with a highlighter
+                    // stroke still has grid lines in it, and they must match the
+                    // gray tiles beside them, but bending each channel of a color
+                    // separately would shift its hue.
+                    for col in 0..<w {
+                        let s = src + col * 3
+                        let d = dst + col * 4
+                        if s[0] == s[1] && s[1] == s[2] {
+                            let v = curve[Int(s[0])]
+                            d[0] = v
+                            d[1] = v
+                            d[2] = v
+                        } else {
+                            d[0] = s[0]
+                            d[1] = s[1]
+                            d[2] = s[2]
+                        }
+                        d[3] = 0xFF
+                    }
                 }
             }
         }
