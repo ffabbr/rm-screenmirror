@@ -58,6 +58,27 @@ The toolbar button turns the mirror on top of whatever the tablet reports, so
 it always wins, and the correction survives the next rotation. Hold **⌥** to
 turn the other way. **⌃⌥F** toggles full screen, alongside the system's ⌃⌘F.
 
+## Themes
+
+Settings offers four: **Default** follows the Mac's light or dark mode, **Light**
+and **Dark** pin one or the other, and **Christmas** turns the page into a winter
+night with fairy lights. They are applied in the fragment shader as the window
+is drawn, so nothing changes on the tablet, and a copied screen is still black
+on white.
+
+## Smooth strokes
+
+Off by default, in Settings. The tablet can look at its screen about fifteen
+times a second, so ink arrives in lumps; the pen's position arrives up to sixty
+times a second. With this on, the app uses the second to work out when each
+pixel of the first was drawn, holds the new ink back, and lets it out at the
+speed it was written. The pointer is slowed to match.
+
+The price is a delay, which has to outlast the longest that ink can take to get
+here: one capture interval plus about 0.13 s, so 0.2 s at the top rate and two
+seconds at one frame every two. Anything that is not ink near the pen's path, a
+page turn or a menu, is shown at once. The tablet is not involved.
+
 ## Copying the screen
 
 **C** — or ⌘C — puts the tablet's screen on the clipboard, as PNG and TIFF.

@@ -1,6 +1,7 @@
 import CoreGraphics
 import Foundation
 import Network
+import QuartzCore
 
 /// Where the pen is, in framebuffer pixels, while it is near enough the glass
 /// for the digitizer to see it.
@@ -27,6 +28,12 @@ final class FrameStore {
     private let penLock = NSLock()
     private var penPointer: PenPointer?
 
+    /// Where the pen has been lately, oldest first, for playing strokes back.
+    private var penTrail: [PenSample] = []
+    /// Enough for the slowest capture rate, where ink is ten seconds old when
+    /// it gets here.
+    private static let trailSeconds = 25.0
+
     /// nil while the pen is out of range.
     var pen: PenPointer? {
         get {
@@ -35,10 +42,32 @@ final class FrameStore {
             return penPointer
         }
         set {
+            // Timed here, on arrival, rather than when the renderer gets round
+            // to it: playback is only as even as these times are.
+            let now = CACurrentMediaTime()
             penLock.lock()
             defer { penLock.unlock() }
+            let last = newValue ?? penPointer
             penPointer = newValue
+            guard let last else { return }
+            penTrail.append(
+                PenSample(
+                    time: now, x: Float(last.x), y: Float(last.y),
+                    inRange: newValue != nil, touching: newValue?.touching ?? false))
+            // Cleared out in batches, as it costs a shuffle of the whole array.
+            if penTrail.count > 3000 {
+                penTrail.removeAll { $0.time < now - Self.trailSeconds }
+            }
         }
+    }
+
+    /// The pen's reports since a moment, and the one before, which is where it
+    /// was at that moment.
+    func trail(since time: Double) -> [PenSample] {
+        penLock.lock()
+        defer { penLock.unlock() }
+        guard let first = penTrail.lastIndex(where: { $0.time <= time }) else { return penTrail }
+        return Array(penTrail[first...])
     }
 
     var info: StreamInfo? { decoder?.info }
@@ -84,11 +113,12 @@ final class FrameStore {
             width: decoder.info.width, height: decoder.info.height)
     }
 
-    /// Hands the renderer everything that changed since the last call.
+    /// Hands the renderer everything that changed since the last call, which
+    /// may be nothing.
     func drain(_ body: (FrameDecoder, [DirtyRect]) -> Void) {
         lock.lock()
         defer { lock.unlock() }
-        guard let decoder, !pending.isEmpty else { return }
+        guard let decoder else { return }
         body(decoder, pending)
         pending.removeAll(keepingCapacity: true)
     }

@@ -50,6 +50,9 @@ struct MirrorWindow: View {
     @State private var alwaysOnTop = false
     @AppStorage(ToolbarRatePreference.key) private var wantsRateSlider = true
     @AppStorage("showsPenPointer") private var showsPointer = true
+    @AppStorage(SmoothStrokesPreference.key) private var smoothsStrokes = false
+    @AppStorage(Theme.key) private var theme = Theme.automatic
+    @Environment(\.colorScheme) private var colorScheme
     @State private var isWideEnoughForRateSlider = true
     @State private var optionIsDown = false
     @State private var modifierMonitor: Any?
@@ -75,7 +78,15 @@ struct MirrorWindow: View {
 
     var body: some View {
         MetalMirrorView(
-            session: session, rotationSteps: rotationSteps, showsPointer: showsPointer)
+            session: session, rotationSteps: rotationSteps, showsPointer: showsPointer,
+            look: theme.look(in: colorScheme),
+            smoothsStrokes: smoothsStrokes, captureFPS: session.maxFPS)
+            // On the app rather than the window, so Settings matches too. Not
+            // `preferredColorScheme`, which on macOS does not reliably let go
+            // again when it goes back to nil.
+            .onChange(of: theme, initial: true) { _, theme in
+                NSApplication.shared.appearance = theme.appearance
+            }
             .overlay { statusOverlay }
             .overlay(alignment: .bottom) { copiedConfirmation }
             // Minimised, hidden, fully covered, or on another Space: in all of
@@ -354,6 +365,9 @@ struct MetalMirrorView: NSViewRepresentable {
     let session: MirrorSession
     let rotationSteps: Int
     let showsPointer: Bool
+    let look: PageLook
+    let smoothsStrokes: Bool
+    let captureFPS: Double
 
     func makeCoordinator() -> MirrorRenderer? {
         MirrorRenderer(store: session.store)
@@ -371,10 +385,9 @@ struct MetalMirrorView: NSViewRepresentable {
         // frames a second, and often none at all.
         view.isPaused = true
         view.enableSetNeedsDisplay = true
-        // Only used while the pen pointer is settling, when it runs unpaused;
-        // asking for 120 lets ProMotion displays use it.
+        // Only used while the pen pointer or a stroke is moving, when it runs
+        // unpaused; asking for 120 lets ProMotion displays use it.
         view.preferredFramesPerSecond = 120
-
         session.onFrame = { [weak view] in
             view?.needsDisplay = true
         }
@@ -384,6 +397,9 @@ struct MetalMirrorView: NSViewRepresentable {
     func updateNSView(_ view: MTKView, context: Context) {
         context.coordinator?.rotationSteps = rotationSteps
         context.coordinator?.showsPointer = showsPointer
+        context.coordinator?.look = look
+        context.coordinator?.smoothsStrokes = smoothsStrokes
+        context.coordinator?.captureFPS = captureFPS
         view.needsDisplay = true
     }
 }

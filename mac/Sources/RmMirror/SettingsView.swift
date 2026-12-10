@@ -6,6 +6,12 @@ enum ToolbarRatePreference {
     static let key = "showsRateSliderInToolbar"
 }
 
+/// Whether ink is played back as it was written, shared between Settings and
+/// the mirror window.
+enum SmoothStrokesPreference {
+    static let key = "smoothsStrokes"
+}
+
 /// The Settings window, reachable from the app menu or with ⌘,.
 ///
 /// The rate lives here in full — with what it costs the tablet spelled out —
@@ -13,9 +19,32 @@ enum ToolbarRatePreference {
 struct SettingsView: View {
     @Bindable var session: MirrorSession
     @AppStorage(ToolbarRatePreference.key) private var showsInToolbar = true
+    @AppStorage(SmoothStrokesPreference.key) private var smoothsStrokes = false
+    @AppStorage(Theme.key) private var theme = Theme.automatic
 
     var body: some View {
         Form {
+            Section {
+                Picker("Theme", selection: $theme) {
+                    ForEach(Theme.allCases) { Text($0.name).tag($0) }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+            } header: {
+                Text("Theme")
+            } footer: {
+                Text(
+                    """
+                    Default follows your Mac's light or dark mode. Themes only \
+                    change this window: the tablet, and anything you copy, stay \
+                    as they are.
+                    """
+                )
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+
             Section {
                 VStack(alignment: .leading, spacing: 10) {
                     Slider(value: $session.captureStep, in: CaptureRate.stepRange, step: 1) {
@@ -60,6 +89,21 @@ struct SettingsView: View {
             }
 
             Section {
+                Toggle("Smooth strokes", isOn: $smoothsStrokes)
+            } footer: {
+                Text(
+                    """
+                    Writes strokes out the way you drew them instead of a piece \
+                    at a time, \(smoothingDelay) behind the pen at this update \
+                    rate. Costs the tablet nothing.
+                    """
+                )
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Section {
                 Toggle("Show in the toolbar", isOn: $showsInToolbar)
             } footer: {
                 Text(
@@ -76,6 +120,12 @@ struct SettingsView: View {
         .formStyle(.grouped)
         .frame(width: 420)
         .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private var smoothingDelay: String {
+        let seconds = StrokeSmoother.expectedDelay(fps: session.maxFPS)
+        return seconds < 1
+            ? String(format: "about %.1f s", seconds) : String(format: "about %.0f s", seconds)
     }
 
     private var load: Double { CaptureRate.estimatedTabletLoad(fps: session.maxFPS) }
