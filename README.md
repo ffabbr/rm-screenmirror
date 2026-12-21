@@ -13,6 +13,19 @@ The reMarkable desktop app mirrors over Wi-Fi, which keeps the radio powered
 and makes the tablet do the encoding. Over USB the tablet is charging anyway,
 and this sends only the pixels that changed.
 
+## Download
+
+Needs a Mac with Apple silicon, macOS 14 or later, and a reMarkable 2.
+
+1. Download the latest `RmMirror-<version>.dmg` from
+   [Releases](../../releases/latest), open it, and drag **reMarkable Mirror** to
+   **Applications**.
+2. The app is not notarised, so macOS blocks the first launch. Right-click the
+   app and choose **Open**, or go to **System Settings → Privacy & Security →
+   Open Anyway**.
+3. Plug in the tablet. The app reaches it over SSH; see [Connecting](#connecting)
+   for the key and the root password.
+
 ## Build
 
 Needs Go (for the tablet agent) and Xcode's Swift toolchain.
@@ -205,3 +218,7 @@ ssh root@10.11.99.1 /tmp/rm-agent -scan /tmp/scan # try every known layout
 If a firmware update moves the framebuffer, `-png` still produces a
 recognizable but shifted image; rows of shift × stride gives the correction,
 which you can pass back with `-offset`.
+
+## License
+
+[MIT](LICENSE)
