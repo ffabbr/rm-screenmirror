@@ -2,6 +2,8 @@ package main
 
 import (
 	"bufio"
+	"context"
+	"errors"
 	"os/exec"
 	"strings"
 	"sync"
@@ -72,6 +74,9 @@ type orientationWatcher struct {
 	current uint8
 	known   bool
 	notify  func(uint8)
+
+	// finished is closed once following has stopped and left no process behind.
+	finished chan struct{}
 }
 
 // Attach registers a client and immediately hands it the orientation we
@@ -110,10 +115,11 @@ func (o *orientationWatcher) set(value uint8) {
 	}
 }
 
-// WatchOrientation starts following xochitl's orientation log. It never fails
-// hard: if the journal cannot be read, the mirror simply never auto-rotates.
-func WatchOrientation(done <-chan struct{}) *orientationWatcher {
-	o := &orientationWatcher{}
+// WatchOrientation starts following xochitl's orientation log until ctx is
+// done. It never fails hard: if the journal cannot be read, the mirror simply
+// never auto-rotates.
+func WatchOrientation(ctx context.Context) *orientationWatcher {
+	o := &orientationWatcher{finished: make(chan struct{})}
 
 	if value, ok := lastLoggedOrientation(); ok {
 		o.set(value)
@@ -126,22 +132,15 @@ func WatchOrientation(done <-chan struct{}) *orientationWatcher {
 	}
 
 	go func() {
-		for {
-			select {
-			case <-done:
-				return
-			default:
-			}
-			if err := followOrientation(o, done); err != nil {
-				vlogf("orientation follow ended: %v", err)
-			}
+		defer close(o.finished)
+		for ctx.Err() == nil {
+			vlogf("orientation follow ended: %v", o.follow(ctx))
 			// journald restarting shouldn't cost us auto-rotation for the rest
 			// of the session, but nor should a permanently broken journalctl
 			// spin us.
 			select {
-			case <-done:
-				return
 			case <-time.After(2 * time.Second):
+			case <-ctx.Done():
 			}
 		}
 	}()
@@ -149,9 +148,8 @@ func WatchOrientation(done <-chan struct{}) *orientationWatcher {
 	return o
 }
 
-// lastLoggedOrientation reads the journal backwards for the most recent
-// rotation. `-r` puts the newest line first, so the first match wins and we
-// stop reading.
+// lastLoggedOrientation searches the recent journal for the latest rotation.
+// `-r` puts the newest line first, so the first match is the one.
 func lastLoggedOrientation() (uint8, bool) {
 	cmd := exec.Command("journalctl", "-u", "xochitl", "-o", "cat",
 		"--no-pager", "-r", "-n", "5000")
@@ -160,7 +158,7 @@ func lastLoggedOrientation() (uint8, bool) {
 		vlogf("journalctl history: %v", err)
 		return 0, false
 	}
-	for _, line := range strings.Split(string(out), "\n") {
+	for line := range strings.Lines(string(out)) {
 		if value, ok := parseOrientation(line); ok {
 			return value, true
 		}
@@ -168,11 +166,15 @@ func lastLoggedOrientation() (uint8, bool) {
 	return 0, false
 }
 
-// followOrientation streams new journal lines until the connection or the
-// agent goes away.
-func followOrientation(o *orientationWatcher, done <-chan struct{}) error {
+// follow streams new journal lines until journalctl fails or ctx is done.
+func (o *orientationWatcher) follow(ctx context.Context) error {
+	// journalctl -f never exits on its own. Cancelling kills it, whether we are
+	// shutting down or have given up reading, say over an absurdly long line.
+	ctx, kill := context.WithCancel(ctx)
+	defer kill()
+
 	// `-n 0` because the history scan already established where we stand.
-	cmd := exec.Command("journalctl", "-u", "xochitl", "-o", "cat",
+	cmd := exec.CommandContext(ctx, "journalctl", "-u", "xochitl", "-o", "cat",
 		"--no-pager", "-f", "-n", "0")
 	pipe, err := cmd.StdoutPipe()
 	if err != nil {
@@ -182,22 +184,12 @@ func followOrientation(o *orientationWatcher, done <-chan struct{}) error {
 		return err
 	}
 
-	// journalctl -f never exits on its own, so shutting down has to kill it.
-	stopped := make(chan struct{})
-	defer close(stopped)
-	go func() {
-		select {
-		case <-done:
-			_ = cmd.Process.Kill()
-		case <-stopped:
-		}
-	}()
-
 	scanner := bufio.NewScanner(pipe)
 	for scanner.Scan() {
 		if value, ok := parseOrientation(scanner.Text()); ok {
 			o.set(value)
 		}
 	}
-	return cmd.Wait()
+	kill()
+	return errors.Join(scanner.Err(), cmd.Wait())
 }

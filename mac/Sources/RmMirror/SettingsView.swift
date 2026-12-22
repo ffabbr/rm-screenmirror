@@ -33,16 +33,12 @@ struct SettingsView: View {
             } header: {
                 Text("Theme")
             } footer: {
-                Text(
+                explanation(
                     """
                     Default follows your Mac's light or dark mode. Themes only \
                     change this window: the tablet, and anything you copy, stay \
                     as they are.
-                    """
-                )
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+                    """)
             }
 
             Section {
@@ -68,58 +64,50 @@ struct SettingsView: View {
                             .foregroundStyle(loadColor)
                     }
 
-                    Text(explanation)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
+                    explanation(rateAdvice)
                 }
                 .padding(.vertical, 4)
             } header: {
                 Text("While you're drawing")
             } footer: {
-                Text(
+                explanation(
                     """
                     When you stop, the tablet idles regardless of this setting, \
                     and it stops entirely while this window isn't visible.
-                    """
-                )
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+                    """)
             }
 
             Section {
                 Toggle("Smooth strokes", isOn: $smoothsStrokes)
             } footer: {
-                Text(
+                explanation(
                     """
                     Writes strokes out the way you drew them instead of a piece \
                     at a time, \(smoothingDelay) behind the pen at this update \
                     rate. Costs the tablet nothing.
-                    """
-                )
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+                    """)
             }
 
             Section {
                 Toggle("Show in the toolbar", isOn: $showsInToolbar)
             } footer: {
-                Text(
+                explanation(
                     """
                     Puts the same slider next to the mirror's window controls. \
                     It hides itself when the window is too narrow for it.
-                    """
-                )
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+                    """)
             }
         }
         .formStyle(.grouped)
         .frame(width: 420)
         .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func explanation(_ text: String) -> some View {
+        Text(text)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
     }
 
     private var smoothingDelay: String {
@@ -142,7 +130,7 @@ struct SettingsView: View {
         }
     }
 
-    private var explanation: String {
+    private var rateAdvice: String {
         switch load {
         case ..<0.15:
             return "Barely touches the tablet. Good for leaving the mirror up all day."

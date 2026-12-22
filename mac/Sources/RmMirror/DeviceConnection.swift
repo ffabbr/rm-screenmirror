@@ -9,6 +9,7 @@ import Foundation
 ///
 /// Nothing is installed: the agent is written to /tmp, which is a tmpfs, so it
 /// vanishes when the tablet reboots.
+///
 /// Immutable after construction, so it is safe to use from the background task
 /// that performs the (blocking) SSH work.
 final class DeviceConnection: @unchecked Sendable {
@@ -55,8 +56,6 @@ final class DeviceConnection: @unchecked Sendable {
             self.log = log
         }
 
-        var isRunning: Bool { process.isRunning }
-
         func terminate() {
             log.fileHandleForReading.readabilityHandler = nil
             guard process.isRunning else { return }
@@ -94,40 +93,40 @@ final class DeviceConnection: @unchecked Sendable {
     }
 
     private static var knownHostsPath: String {
-        let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        let dir = URL.applicationSupportDirectory
             .appendingPathComponent("RmMirror", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir.appendingPathComponent("known_hosts").path
     }
 
-    /// Runs one command on the tablet and waits for it to finish.
-    @discardableResult
-    private func run(
-        _ remoteCommand: String, stdin input: Data? = nil, retrying: Bool = false
-    ) throws -> String {
+    private func sshProcess(_ remoteCommand: String, options: [String] = []) -> Process {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
-        process.arguments = sshOptions + ["root@\(Self.host)", remoteCommand]
+        process.arguments = sshOptions + options + ["root@\(Self.host)", remoteCommand]
+        return process
+    }
+
+    /// Runs one command on the tablet and waits for it to finish, feeding it a
+    /// file if there is one to feed.
+    @discardableResult
+    private func run(
+        _ remoteCommand: String, input: URL? = nil, retrying: Bool = false
+    ) throws -> String {
+        // ConnectTimeout only covers connecting. With the cable pulled any
+        // later, ssh would sit there until TCP gave up, minutes from now.
+        let process = sshProcess(
+            remoteCommand, options: ["-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2"])
 
         let out = Pipe()
         let err = Pipe()
-        let inPipe = Pipe()
         process.standardOutput = out
         process.standardError = err
-        process.standardInput = inPipe
+        // The file itself rather than a pipe we fill: if ssh dies halfway, as
+        // it does when the cable comes out, writing to that pipe raises SIGPIPE
+        // and takes the whole app down.
+        process.standardInput = try input.map(FileHandle.init(forReadingFrom:)) ?? .nullDevice
 
         try process.run()
-
-        // Write the payload on a background queue so a large binary can't
-        // deadlock against a full pipe buffer.
-        if let input {
-            DispatchQueue.global(qos: .userInitiated).async {
-                inPipe.fileHandleForWriting.write(input)
-                try? inPipe.fileHandleForWriting.close()
-            }
-        } else {
-            try? inPipe.fileHandleForWriting.close()
-        }
 
         let stdout = out.fileHandleForReading.readDataToEndOfFile()
         let stderr = err.fileHandleForReading.readDataToEndOfFile()
@@ -140,14 +139,15 @@ final class DeviceConnection: @unchecked Sendable {
             // and trust the new one, as accept-new would have on first contact.
             if !retrying, message.contains("REMOTE HOST IDENTIFICATION HAS CHANGED") {
                 try? FileManager.default.removeItem(atPath: Self.knownHostsPath)
-                return try run(remoteCommand, stdin: input, retrying: true)
+                return try run(remoteCommand, input: input, retrying: true)
             }
             if message.contains("Permission denied") || message.contains("publickey") {
                 throw ConnectionError.authenticationFailed
             }
             throw ConnectionError.sshFailed(status: process.terminationStatus, output: message)
         }
-        return String(decoding: stdout, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        return String(decoding: stdout, as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     /// Uploads the agent if the tablet doesn't already have this exact build,
@@ -159,8 +159,16 @@ final class DeviceConnection: @unchecked Sendable {
             throw ConnectionError.agentResourceMissing
         }
 
-        let localDigest = Insecure.MD5.hash(data: binary).map { String(format: "%02x", $0) }.joined()
-        let remoteDigest = try run("md5sum \(Self.remotePath) 2>/dev/null | cut -d' ' -f1")
+        // While we are there, clear out any agent left over from a previous run,
+        // and give it a moment to let go of the port.
+        let remoteDigest = try run(
+            """
+            md5sum \(Self.remotePath) 2>/dev/null | cut -d' ' -f1
+            kill $(pidof rm-agent) 2>/dev/null && sleep 1
+            true
+            """)
+        let localDigest = Insecure.MD5.hash(data: binary)
+            .map { String(format: "%02x", $0) }.joined()
 
         if remoteDigest != localDigest {
             // Write to a temporary name and move into place: overwriting a
@@ -171,21 +179,12 @@ final class DeviceConnection: @unchecked Sendable {
                 && chmod +x \(Self.remotePath).new \
                 && mv \(Self.remotePath).new \(Self.remotePath)
                 """,
-                stdin: binary)
+                input: url)
         }
 
-        // Clear out any agent left over from a previous run before rebinding
-        // the port.
-        _ = try? run("kill $(pidof rm-agent) 2>/dev/null; sleep 1; true")
-
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
-        process.arguments =
-            sshOptions + [
-                "root@\(Self.host)",
-                "exec \(Self.remotePath) -listen \(Self.host):\(Self.port) "
-                    + "-maxfps \(String(format: "%.1f", maxFPS)) -clientwait 30s",
-            ]
+        let process = sshProcess(
+            "exec \(Self.remotePath) -listen \(Self.host):\(Self.port) "
+                + "-maxfps \(String(format: "%.1f", maxFPS)) -clientwait 30s")
 
         let inPipe = Pipe()
         let logPipe = Pipe()
@@ -204,9 +203,7 @@ final class DeviceConnection: @unchecked Sendable {
             }
             let text = String(decoding: data, as: UTF8.self)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            if !text.isEmpty {
-                FileHandle.standardError.write(Data("[agent] \(text)\n".utf8))
-            }
+            if !text.isEmpty { logLine("agent", text) }
         }
 
         try process.run()

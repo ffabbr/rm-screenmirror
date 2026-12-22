@@ -1,8 +1,10 @@
 package main
 
 import (
+	"net"
 	"os"
 	"syscall"
+	"time"
 	"unsafe"
 )
 
@@ -18,4 +20,24 @@ func absMax(f *os.File, axis uint16) (int32, bool) {
 		return 0, false
 	}
 	return info[2], true
+}
+
+// setUnackedTimeout makes the kernel fail a connection whose data has gone
+// unacknowledged for this long, instead of retransmitting for a quarter of an
+// hour first.
+func setUnackedTimeout(conn *net.TCPConn, timeout time.Duration) error {
+	const tcpUserTimeout = 18 // TCP_USER_TIMEOUT, which syscall does not name
+	raw, err := conn.SyscallConn()
+	if err != nil {
+		return err
+	}
+	var sockErr error
+	err = raw.Control(func(fd uintptr) {
+		sockErr = syscall.SetsockoptInt(
+			int(fd), syscall.IPPROTO_TCP, tcpUserTimeout, int(timeout.Milliseconds()))
+	})
+	if err != nil {
+		return err
+	}
+	return sockErr
 }

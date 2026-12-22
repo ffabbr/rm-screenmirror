@@ -22,8 +22,8 @@ const (
 	// FormatGray16 is the pre-3.24 layout: 16-bit little-endian grayscale
 	// stored landscape. Only the high byte carries meaningful precision.
 	FormatGray16 PixelFormat = 0
-	// FormatBGRA is the 3.24+ layout: 32-bit BGRA stored portrait and
-	// vertically flipped. Carries real color for PDFs.
+	// FormatBGRA is the 3.24+ layout: 32-bit BGRA stored portrait. Carries
+	// real color for PDFs.
 	FormatBGRA PixelFormat = 1
 )
 
@@ -43,12 +43,13 @@ type Layout struct {
 	// PointerOffset is added to the discovered map address. It is an
 	// empirically determined constant, not something we can derive.
 	PointerOffset int64
-	// Flipped reports whether row 0 of the buffer is the bottom of the screen.
-	Flipped bool
 }
 
+// Stride is the length of one row in bytes.
+func (l Layout) Stride() int { return l.Width * l.BytesPerPixel }
+
 // SizeBytes is the length of one full frame.
-func (l Layout) SizeBytes() int { return l.Width * l.Height * l.BytesPerPixel }
+func (l Layout) SizeBytes() int { return l.Stride() * l.Height }
 
 var (
 	layoutLegacy = Layout{
@@ -57,19 +58,16 @@ var (
 		Height:        1404,
 		BytesPerPixel: 2,
 		PointerOffset: 0,
-		Flipped:       false,
 	}
+	// Verified against firmware 3.27.3: row 0 really is the top of the screen.
+	// goMarkableStream flips here only because GL textures have a bottom-left
+	// origin, which is a property of its renderer, not of the buffer.
 	layoutNew = Layout{
 		Format:        FormatBGRA,
 		Width:         1404,
 		Height:        1872,
 		BytesPerPixel: 4,
 		PointerOffset: 2629632,
-		// Verified against firmware 3.27.3: row 0 really is the top of the
-		// screen. goMarkableStream flips here only because GL textures have a
-		// bottom-left origin, which is a property of its renderer, not of the
-		// buffer.
-		Flipped: false,
 	}
 )
 
@@ -82,13 +80,11 @@ type Framebuffer struct {
 	addr int64
 }
 
-// OpenFramebuffer locates xochitl and maps its framebuffer for reading.
-func OpenFramebuffer(offsetOverride int64, haveOverride bool) (*Framebuffer, error) {
-	layout, err := detectLayout()
-	if err != nil {
-		return nil, err
-	}
-	if haveOverride {
+// OpenFramebuffer locates xochitl's framebuffer and opens it for reading. A
+// non-negative offsetOverride replaces the layout's own pointer offset.
+func OpenFramebuffer(offsetOverride int64) (*Framebuffer, error) {
+	layout := detectLayout()
+	if offsetOverride >= 0 {
 		layout.PointerOffset = offsetOverride
 	}
 
@@ -216,19 +212,19 @@ func findFramebufferAddr(pid string, pointerOffset int64) (int64, error) {
 
 // detectLayout picks the framebuffer layout from the firmware version in
 // /etc/os-release. Anything >= 3.24 uses the color BGRA buffer.
-func detectLayout() (Layout, error) {
+func detectLayout() Layout {
 	major, minor, err := readFirmwareVersion("/etc/os-release")
 	if err != nil {
 		// Not fatal: the legacy layout is the safer guess, and -offset can
 		// override if we guessed wrong.
 		logf("could not read firmware version (%v); assuming pre-3.24 layout", err)
-		return layoutLegacy, nil
+		return layoutLegacy
 	}
 	logf("firmware %d.%d", major, minor)
 	if major > 3 || (major == 3 && minor >= 24) {
-		return layoutNew, nil
+		return layoutNew
 	}
-	return layoutLegacy, nil
+	return layoutLegacy
 }
 
 func readFirmwareVersion(path string) (major, minor int, err error) {

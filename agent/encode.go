@@ -17,28 +17,6 @@ const (
 	kindColor uint8 = 1 // 3 bytes per pixel, BGR
 )
 
-// Frame header flag bits.
-const (
-	flagLZ4 uint8 = 1 << 0
-	// The message is not pixels at all: a one-byte orientation code. Riding
-	// the frame header rather than inventing a second channel keeps the
-	// stream a single ordered sequence, so a rotation can never be applied
-	// out of step with the frames around it.
-	flagOrientation uint8 = 1 << 1
-	// Not pixels either: where the pen is hovering. See penMessage.
-	flagPen uint8 = 1 << 2
-)
-
-// orientationMessage builds the out-of-band frame announcing a rotation.
-func orientationMessage(value uint8) []byte {
-	out := make([]byte, 10)
-	out[0] = flagOrientation
-	binary.LittleEndian.PutUint32(out[1:5], 1)
-	binary.LittleEndian.PutUint32(out[5:9], 1)
-	out[9] = value
-	return out
-}
-
 // Encoder turns successive raw framebuffer reads into a stream of changed
 // tiles. E-ink usage typically dirties a few percent of the screen per frame,
 // so this is what makes a 10 MB framebuffer streamable over USB.
@@ -50,12 +28,17 @@ type Encoder struct {
 	prev  []byte // previous frame, raw device bytes
 	valid bool   // whether prev holds a real frame yet
 
-	payload []byte // reusable uncompressed tile payload
-	comp    []byte // reusable compressed output
-	dirty   []bool // reusable per-tile changed flags
+	// Reused from one frame to the next: the uncompressed tile payload, the
+	// compressed output, the per-tile changed flags, and the compressor, whose
+	// hash table is 128 KB to allocate and clear.
+	payload    []byte
+	comp       []byte
+	dirty      []bool
+	compressor lz4.Compressor
 }
 
-// NewEncoder builds an encoder for the given framebuffer layout.
+// NewEncoder builds an encoder for the given framebuffer layout. Its first
+// frame carries every tile, so a new client needs a new encoder.
 func NewEncoder(layout Layout) *Encoder {
 	tilesX := (layout.Width + TileSize - 1) / TileSize
 	tilesY := (layout.Height + TileSize - 1) / TileSize
@@ -71,47 +54,37 @@ func NewEncoder(layout Layout) *Encoder {
 // TileCount is the total number of tiles covering the screen.
 func (e *Encoder) TileCount() int { return e.tilesX * e.tilesY }
 
-// Invalidate forces the next Encode to emit every tile. Used when a client
-// connects and needs a complete picture to start from.
-func (e *Encoder) Invalidate() { e.valid = false }
+// tile is the pixel rectangle covered by one tile.
+type tile struct {
+	x, y, w, h int
+}
 
-// tileBounds returns the pixel rectangle covered by a tile index.
-func (e *Encoder) tileBounds(index int) (x0, y0, w, h int) {
-	tx := index % e.tilesX
-	ty := index / e.tilesX
-	x0, y0 = tx*TileSize, ty*TileSize
-	w, h = TileSize, TileSize
-	if x0+w > e.layout.Width {
-		w = e.layout.Width - x0
-	}
-	if y0+h > e.layout.Height {
-		h = e.layout.Height - y0
-	}
-	return
+func (e *Encoder) tileAt(index int) tile {
+	x := index % e.tilesX * TileSize
+	y := index / e.tilesX * TileSize
+	return tile{x, y, min(TileSize, e.layout.Width-x), min(TileSize, e.layout.Height-y)}
 }
 
 // Encode compares frame against the previous one and returns a wire-ready
-// frame body plus the number of tiles it contains. The returned slice is only
-// valid until the next call to Encode.
+// message plus the number of tiles it contains, or nothing at all if the two
+// are the same. The returned slice is only valid until the next call.
 func (e *Encoder) Encode(frame []byte) (body []byte, tiles int) {
-	bpp := e.layout.BytesPerPixel
-	stride := e.layout.Width * bpp
+	e.payload = append(e.payload[:0], 0, 0) // tile count placeholder
 
-	e.payload = e.payload[:0]
-	e.payload = append(e.payload, 0, 0) // tile count placeholder
-
-	dirty := e.markDirty(frame, stride, bpp)
-	for index := 0; index < e.TileCount(); index++ {
-		if !dirty[index] {
+	for index, changed := range e.markDirty(frame) {
+		if !changed {
 			continue
 		}
-		x0, y0, w, h := e.tileBounds(index)
-		e.appendTile(frame, index, x0, y0, w, h, stride, bpp)
-		e.copyTileToPrev(frame, x0, y0, w, h, stride, bpp)
+		t := e.tileAt(index)
+		e.appendTile(frame, index, t)
+		e.copyTileToPrev(frame, t)
 		tiles++
 	}
 	e.valid = true
 
+	if tiles == 0 {
+		return nil, 0
+	}
 	binary.LittleEndian.PutUint16(e.payload[0:2], uint16(tiles))
 	return e.compress(e.payload), tiles
 }
@@ -127,20 +100,16 @@ func (e *Encoder) Encode(frame []byte) (body []byte, tiles int) {
 // touch less memory still lose: per-tile FNV hashing halves the bytes read but
 // runs at less than half the speed, because bytes.Equal is hand-written
 // assembly and a Go multiply chain is not. Exact comparison it is.
-func (e *Encoder) markDirty(frame []byte, stride, bpp int) []bool {
-	n := e.TileCount()
-	dirty := e.dirty[:n]
-
+func (e *Encoder) markDirty(frame []byte) []bool {
+	dirty := e.dirty
+	for i := range dirty {
+		dirty[i] = !e.valid
+	}
 	if !e.valid {
-		for i := range dirty {
-			dirty[i] = true
-		}
 		return dirty
 	}
-	for i := range dirty {
-		dirty[i] = false
-	}
 
+	stride, bpp := e.layout.Stride(), e.layout.BytesPerPixel
 	for y := 0; y < e.layout.Height; y++ {
 		off := y * stride
 		if bytes.Equal(frame[off:off+stride], e.prev[off:off+stride]) {
@@ -151,13 +120,8 @@ func (e *Encoder) markDirty(frame []byte, stride, bpp int) []bool {
 			if dirty[base+tx] {
 				continue
 			}
-			x0 := tx * TileSize
-			w := TileSize
-			if x0+w > e.layout.Width {
-				w = e.layout.Width - x0
-			}
-			lo := off + x0*bpp
-			hi := lo + w*bpp
+			lo := off + tx*TileSize*bpp
+			hi := min(lo+TileSize*bpp, off+stride)
 			if !bytes.Equal(frame[lo:hi], e.prev[lo:hi]) {
 				dirty[base+tx] = true
 			}
@@ -168,32 +132,32 @@ func (e *Encoder) markDirty(frame []byte, stride, bpp int) []bool {
 
 // copyTileToPrev updates only the tiles we actually sent, which avoids a full
 // 10 MB memcpy on every single frame.
-func (e *Encoder) copyTileToPrev(frame []byte, x0, y0, w, h, stride, bpp int) {
-	rowLen := w * bpp
-	for y := y0; y < y0+h; y++ {
-		off := y*stride + x0*bpp
+func (e *Encoder) copyTileToPrev(frame []byte, t tile) {
+	stride, bpp := e.layout.Stride(), e.layout.BytesPerPixel
+	rowLen := t.w * bpp
+	for y := t.y; y < t.y+t.h; y++ {
+		off := y*stride + t.x*bpp
 		copy(e.prev[off:off+rowLen], frame[off:off+rowLen])
 	}
 }
 
 // appendTileHeader writes the per-tile { index u16, kind u8 } prefix.
 func (e *Encoder) appendTileHeader(index int, kind uint8) {
-	var hdr [3]byte
-	binary.LittleEndian.PutUint16(hdr[0:2], uint16(index))
-	hdr[2] = kind
-	e.payload = append(e.payload, hdr[:]...)
+	e.payload = append(e.payload, byte(index), byte(index>>8), kind)
 }
 
 // appendTile writes one tile's header and pixels to the payload, collapsing to
 // a single byte per pixel whenever the tile carries no color — which is every
 // tile of handwriting, and most tiles of anything else.
-func (e *Encoder) appendTile(frame []byte, index, x0, y0, w, h, stride, bpp int) {
+func (e *Encoder) appendTile(frame []byte, index int, t tile) {
+	stride, bpp := e.layout.Stride(), e.layout.BytesPerPixel
+
 	if e.layout.Format == FormatGray16 {
 		e.appendTileHeader(index, kindGray)
 		// gray16le: the high byte carries the visible precision.
-		for y := y0; y < y0+h; y++ {
-			row := frame[y*stride+x0*bpp:]
-			for x := 0; x < w; x++ {
+		for y := t.y; y < t.y+t.h; y++ {
+			row := frame[y*stride+t.x*bpp:]
+			for x := 0; x < t.w; x++ {
 				e.payload = append(e.payload, row[x*2+1])
 			}
 		}
@@ -202,9 +166,9 @@ func (e *Encoder) appendTile(frame []byte, index, x0, y0, w, h, stride, bpp int)
 
 	// BGRA. Decide gray vs color in one pass over the tile.
 	color := false
-	for y := y0; y < y0+h && !color; y++ {
-		row := frame[y*stride+x0*bpp:]
-		for x := 0; x < w; x++ {
+	for y := t.y; y < t.y+t.h && !color; y++ {
+		row := frame[y*stride+t.x*bpp:]
+		for x := 0; x < t.w; x++ {
 			b, g, r := row[x*4], row[x*4+1], row[x*4+2]
 			if b != g || g != r {
 				color = true
@@ -219,14 +183,14 @@ func (e *Encoder) appendTile(frame []byte, index, x0, y0, w, h, stride, bpp int)
 	}
 	e.appendTileHeader(index, kind)
 
-	for y := y0; y < y0+h; y++ {
-		row := frame[y*stride+x0*bpp:]
+	for y := t.y; y < t.y+t.h; y++ {
+		row := frame[y*stride+t.x*bpp:]
 		if color {
-			for x := 0; x < w; x++ {
+			for x := 0; x < t.w; x++ {
 				e.payload = append(e.payload, row[x*4], row[x*4+1], row[x*4+2])
 			}
 		} else {
-			for x := 0; x < w; x++ {
+			for x := 0; x < t.w; x++ {
 				e.payload = append(e.payload, row[x*4])
 			}
 		}
@@ -237,22 +201,20 @@ func (e *Encoder) appendTile(frame []byte, index, x0, y0, w, h, stride, bpp int)
 // actually helps. The block format is the standard one, which Apple's
 // Compression framework decodes natively as COMPRESSION_LZ4_RAW.
 func (e *Encoder) compress(payload []byte) []byte {
-	bound := lz4.CompressBlockBound(len(payload))
-	if cap(e.comp) < bound+9 {
-		e.comp = make([]byte, bound+9)
+	size := frameHeaderSize + lz4.CompressBlockBound(len(payload))
+	if len(e.comp) < size {
+		e.comp = make([]byte, size)
 	}
-	out := e.comp[:cap(e.comp)]
+	out := e.comp
 
-	n, err := (&lz4.Compressor{}).CompressBlock(payload, out[9:])
+	n, err := e.compressor.CompressBlock(payload, out[frameHeaderSize:])
 	flags := flagLZ4
 	if err != nil || n == 0 || n >= len(payload) {
 		// Incompressible (or too small to bother): store it verbatim.
 		flags = 0
-		n = copy(out[9:], payload)
+		n = copy(out[frameHeaderSize:], payload)
 	}
 
-	out[0] = flags
-	binary.LittleEndian.PutUint32(out[1:5], uint32(n))
-	binary.LittleEndian.PutUint32(out[5:9], uint32(len(payload)))
-	return out[:9+n]
+	putFrameHeader(out, flags, n, len(payload))
+	return out[:frameHeaderSize+n]
 }

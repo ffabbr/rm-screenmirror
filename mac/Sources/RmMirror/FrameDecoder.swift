@@ -13,40 +13,33 @@ struct StreamInfo {
     let width: Int
     let height: Int
     let tileSize: Int
-    let flipped: Bool
 
     var tilesX: Int { (width + tileSize - 1) / tileSize }
     var tilesY: Int { (height + tileSize - 1) / tileSize }
 
     /// Length of the hello header on the wire.
     static let headerLength = 20
+    /// Must match `protocolVersion` in the agent.
+    private static let protocolVersion: UInt8 = 2
 
     init?(header: Data) {
-        guard header.count >= Self.headerLength else { return nil }
-        let bytes = [UInt8](header)
-        guard bytes[0] == 0x52, bytes[1] == 0x4D, bytes[2] == 0x46, bytes[3] == 0x42 else {
-            return nil  // not "RMFB"
-        }
-        guard bytes[4] == 2 else { return nil }  // protocol version
-        guard let format = PixelFormat(rawValue: bytes[5]) else { return nil }
-
-        func u32(_ offset: Int) -> Int {
-            Int(UInt32(bytes[offset]) | UInt32(bytes[offset + 1]) << 8
-                | UInt32(bytes[offset + 2]) << 16 | UInt32(bytes[offset + 3]) << 24)
-        }
+        guard header.count >= Self.headerLength,
+            header.prefix(4).elementsEqual("RMFB".utf8),
+            header.littleEndian(at: 4, as: UInt8.self) == Self.protocolVersion,
+            let format = PixelFormat(rawValue: header.littleEndian(at: 5, as: UInt8.self))
+        else { return nil }
 
         self.format = format
-        self.width = u32(6)
-        self.height = u32(10)
-        self.tileSize = Int(UInt16(bytes[14]) | UInt16(bytes[15]) << 8)
-        self.flipped = bytes[16] != 0
+        width = Int(header.littleEndian(at: 6, as: UInt32.self))
+        height = Int(header.littleEndian(at: 10, as: UInt32.self))
+        tileSize = Int(header.littleEndian(at: 14, as: UInt16.self))
 
         guard width > 0, height > 0, tileSize > 0 else { return nil }
     }
 }
 
-/// One decoded update: which tile rectangles changed, so the renderer only has
-/// to re-upload those.
+/// A part of the screen that changed, so the renderer only has to re-upload
+/// that.
 struct DirtyRect {
     let x: Int
     let y: Int
@@ -63,7 +56,7 @@ final class FrameDecoder {
     let info: StreamInfo
 
     /// Full-screen BGRA pixels. Only touched under the caller's lock.
-    private(set) var pixels: UnsafeMutablePointer<UInt8>
+    let pixels: UnsafeMutablePointer<UInt8>
     let bytesPerRow: Int
 
     private var scratch: UnsafeMutablePointer<UInt8>
@@ -114,31 +107,18 @@ final class FrameDecoder {
     /// Decodes one frame body (already stripped of its 9-byte length header)
     /// into `pixels`, returning the rectangles that changed.
     func decode(body: Data, compressed: Bool, rawLength: Int) throws -> [DirtyRect] {
-        let payload: UnsafeMutablePointer<UInt8>
-        let payloadCount: Int
+        try body.withUnsafeBytes { body in
+            guard let bytes = body.bindMemory(to: UInt8.self).baseAddress else {
+                throw DecodeError.truncated
+            }
+            guard compressed else { return try scatter(payload: bytes, count: body.count) }
 
-        if compressed {
             ensureScratch(rawLength)
-            let written = body.withUnsafeBytes { src -> Int in
-                guard let base = src.bindMemory(to: UInt8.self).baseAddress else { return 0 }
-                return compression_decode_buffer(
-                    scratch, rawLength, base, body.count, nil, COMPRESSION_LZ4_RAW)
-            }
+            let written = compression_decode_buffer(
+                scratch, rawLength, bytes, body.count, nil, COMPRESSION_LZ4_RAW)
             guard written == rawLength else { throw DecodeError.decompressionFailed }
-            payload = scratch
-            payloadCount = written
-        } else {
-            ensureScratch(body.count)
-            body.withUnsafeBytes { src in
-                if let base = src.bindMemory(to: UInt8.self).baseAddress {
-                    scratch.update(from: base, count: body.count)
-                }
-            }
-            payload = scratch
-            payloadCount = body.count
+            return try scatter(payload: scratch, count: written)
         }
-
-        return try scatter(payload: payload, count: payloadCount)
     }
 
     private func ensureScratch(_ needed: Int) {
@@ -149,7 +129,7 @@ final class FrameDecoder {
     }
 
     /// Walks the tile records and writes each one into the full-size image.
-    private func scatter(payload: UnsafeMutablePointer<UInt8>, count: Int) throws -> [DirtyRect] {
+    private func scatter(payload: UnsafePointer<UInt8>, count: Int) throws -> [DirtyRect] {
         guard count >= 2 else { throw DecodeError.truncated }
         let tileCount = Int(UInt16(payload[0]) | UInt16(payload[1]) << 8)
 
@@ -186,7 +166,7 @@ final class FrameDecoder {
     }
 
     private func writeTile(
-        source: UnsafeMutablePointer<UInt8>, x0: Int, y0: Int, w: Int, h: Int,
+        source: UnsafePointer<UInt8>, x0: Int, y0: Int, w: Int, h: Int,
         sourceBytesPerPixel: Int
     ) {
         Self.toneCurve.withUnsafeBufferPointer { curve in

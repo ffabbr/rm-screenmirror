@@ -19,7 +19,7 @@ import (
 // decodeFrame converts raw device bytes into a displayable image.
 func decodeFrame(frame []byte, layout Layout) image.Image {
 	w, h := layout.Width, layout.Height
-	stride := w * layout.BytesPerPixel
+	stride := layout.Stride()
 
 	if layout.Format == FormatGray16 {
 		img := image.NewGray(image.Rect(0, 0, w, h))
@@ -35,12 +35,8 @@ func decodeFrame(frame []byte, layout Layout) image.Image {
 	img := image.NewRGBA(image.Rect(0, 0, w, h))
 	for y := 0; y < h; y++ {
 		row := frame[y*stride:]
-		dy := y
-		if layout.Flipped {
-			dy = h - 1 - y
-		}
 		for x := 0; x < w; x++ {
-			img.SetRGBA(x, dy, color.RGBA{
+			img.SetRGBA(x, y, color.RGBA{
 				R: row[x*4+2], G: row[x*4+1], B: row[x*4], A: 255,
 			})
 		}

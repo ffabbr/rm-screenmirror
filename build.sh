@@ -1,5 +1,6 @@
 #!/bin/bash
 # Builds the reMarkable capture agent and the macOS app that embeds it.
+# Usage: build.sh [debug|release]
 set -euo pipefail
 
 cd "$(dirname "$0")"

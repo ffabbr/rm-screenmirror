@@ -106,8 +106,8 @@ does not also reach whatever you were typing into.
 A hidden mirror has told the tablet to stop capturing, so its last frame can be
 minutes old. Copying from a hidden window therefore resumes capture, waits for
 one look, and pauses again — about half a second, not one period of the update
-rate: the agent is blocked at the top of its loop rather than sleeping, so it
-reads the framebuffer the moment it is told to.
+rate: resuming wakes the agent from whatever it was waiting for, so it reads the
+framebuffer the moment it is told to.
 
 The image is built from the decoded pixels, not grabbed from the window: it is
 the full 1404 × 1872 whatever size the window happens to be, without the
@@ -118,7 +118,7 @@ screenshot matches what you were looking at.
 
 Unplugging is not an error, and neither is a tablet that is still booting: the
 app keeps retrying with a backoff, watches for the USB interface appearing, and
-reconnects on its own. Three things are worth knowing if you touch this code:
+reconnects on its own. Four things are worth knowing if you touch this code:
 
 - macOS ignores `SO_SNDTIMEO` for `connect()`. A blocking probe against a
   tablet that is plugged in but not yet answering — the first second or two
@@ -133,6 +133,9 @@ reconnects on its own. Three things are worth knowing if you touch this code:
   the capture loop: at the slow end of the rate ladder the loop only comes round
   every ten seconds, and a heartbeat carried by it would arrive too late to tell
   a working stream from a wedged one.
+- The agent has the same problem from the other end, and would keep capturing
+  every stroke for a Mac that is gone. It gives up on a connection once 15 s of
+  data has gone unacknowledged, and exits if nobody reconnects within 30 s.
 
 ## How it works
 
@@ -191,7 +194,7 @@ be opened the mirror still works, just with a slightly later first stroke.
 | Diff + encode | 41 ms/frame |
 | **Ceiling while drawing** | **~16 fps** |
 | First (full) frame | 10.5 MB → 150 KB on the wire, 17× |
-| Idle traffic | ~2 bytes every 2 s |
+| Idle traffic | 11 bytes every 2 s |
 | **CPU, idle** | **~1% of one core** |
 | **CPU, window hidden** | **0%** |
 | CPU while drawing | ~100% of one core (of two); `xochitl` stays at 2% |

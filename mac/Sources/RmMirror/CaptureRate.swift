@@ -13,8 +13,6 @@ enum CaptureRate {
     /// these is a visibly different answer.
     static let steps: [Double] = [0.1, 0.5, 2, 5, 15]
 
-    /// One frame every ten seconds. Barely costs the tablet anything.
-    static var minimum: Double { steps.first! }
     /// The rM2 is memory-bandwidth bound reading its own framebuffer and
     /// cannot sustain more than about 16 fps, so this is the top of the range.
     static var maximum: Double { steps.last! }
@@ -39,8 +37,8 @@ enum CaptureRate {
     /// How the rate reads to a person. Below one frame a second, an interval
     /// is much easier to picture than a fraction.
     static func describe(fps: Double) -> String {
-        // One frame a second is a step on the ladder, so the singular is
-        // reachable and worth spelling correctly.
+        // One frame a second is not on the ladder, but a rate stored by an
+        // older build can still be one.
         if fps >= 1 {
             let whole = Int(fps.rounded())
             return whole == 1 ? "one frame per second" : "\(whole) frames per second"

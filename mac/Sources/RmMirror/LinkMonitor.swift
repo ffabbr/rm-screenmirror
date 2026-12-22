@@ -15,6 +15,7 @@ import Network
 /// This is only ever an optimisation. `MirrorSession` polls on its own as well,
 /// so a plug-in that produces no path update at all is still picked up, just a
 /// couple of seconds later.
+///
 /// Unchecked because the only mutable state, `lastPoke`, is touched solely from
 /// the serial `queue` that the path handlers run on.
 final class LinkMonitor: @unchecked Sendable {

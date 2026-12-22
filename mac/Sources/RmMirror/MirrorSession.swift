@@ -43,8 +43,6 @@ final class MirrorSession {
     }
 
     private(set) var state: State = .idle
-    private(set) var stats = StreamStats()
-    private(set) var info: StreamInfo?
     private(set) var orientation: DeviceOrientation = .portrait
 
     /// How often the tablet captures while you are drawing. Changing this is
@@ -66,7 +64,7 @@ final class MirrorSession {
         set { maxFPS = CaptureRate.fps(atStep: Int(newValue.rounded())) }
     }
 
-    static let captureRateKey = "captureRateFPS"
+    private static let captureRateKey = "captureRateFPS"
 
     init() {
         let stored = UserDefaults.standard.double(forKey: Self.captureRateKey)
@@ -91,10 +89,9 @@ final class MirrorSession {
     /// A hidden window stops the tablet capturing altogether, which means the
     /// last decoded frame can be minutes old — fine for a window nobody is
     /// looking at, wrong for a screenshot taken from another app. Resuming
-    /// makes the agent read the framebuffer immediately: it is blocked at the
-    /// top of its loop rather than sleeping out the capture interval, so this
-    /// waits for a round trip and a frame's work — about 60 ms of tablet — and
-    /// not for one period of a rate that may be ten seconds long.
+    /// makes the agent look immediately, whatever it was waiting for, so this
+    /// takes a round trip and a frame's work — about 60 ms of tablet — and not
+    /// one period of a rate that may be ten seconds long.
     func refreshWhilePaused() async {
         guard !isWindowVisible, state == .streaming, let client else { return }
         client.setWatching(true)
@@ -110,7 +107,6 @@ final class MirrorSession {
     private var retryTask: Task<Void, Never>?
     private var watchdog: Task<Void, Never>?
     private var linkMonitor: LinkMonitor?
-    private var stopped = true
 
     /// Consecutive failed attempts, which is what the backoff is computed from.
     /// Reset the moment a stream actually comes up.
@@ -127,23 +123,22 @@ final class MirrorSession {
         // Re-activating the app fires onAppear again; without this guard a
         // second session would start a second agent, and each would kill the
         // other's process on launch.
-        guard stopped else { return }
-        stopped = false
+        guard state == .idle else { return }
         connect()
     }
 
-    func stop() {
-        stopped = true
-        teardown()
-        state = .idle
-    }
-
+    /// Starts over at once, without sitting out a backoff the user cannot see.
     func restart() {
-        guard !stopped else { return }
-        // An explicit "Try Again" should not have to sit out a backoff the
-        // user cannot see.
         failures = 0
         teardown()
+        connect()
+    }
+
+    /// Starts over after something went wrong. Counting it keeps a stream that
+    /// dies the instant it comes up from spinning the loop at full speed.
+    private func reconnectAfterFailure() {
+        teardown()
+        failures += 1
         connect()
     }
 
@@ -158,7 +153,6 @@ final class MirrorSession {
         client = nil
         agent?.terminate()
         agent = nil
-        info = nil
     }
 
     /// Something about the machine's network interfaces changed, which usually
@@ -166,41 +160,37 @@ final class MirrorSession {
     /// the device, or sitting on a failure between retries — take the hint and
     /// try immediately rather than waiting out the timer.
     private func linkChanged() {
-        guard !stopped else { return }
         switch state {
-        case .failed, .waitingForDevice, .idle:
-            failures = 0
-            teardown()
-            connect()
+        case .idle:
+            break  // not started yet
+        case .failed, .waitingForDevice:
+            restart()
         case .connecting, .streaming:
             // An attempt is already in flight, so normally it should be left to
             // succeed or fail on its own. The cable being gone is the exception
             // — nothing it is waiting on can happen now, and this is what makes
             // an unplug show the right screen at once instead of after the
             // stall watchdog notices.
-            guard !DeviceConnection.hasUSBLink() else { return }
-            failures = 0
-            teardown()
-            connect()
+            if !DeviceConnection.hasUSBLink() { restart() }
         }
     }
 
     private func connect() {
-        guard !stopped else { return }
         retryTask?.cancel()
         // Start from the truth rather than from "looking", so an unplugged Mac
         // never flashes a search it isn't doing.
-        state = DeviceConnection.hasUSBLink() ? .connecting("Looking for reMarkable…") : .waitingForDevice
+        state = DeviceConnection.hasUSBLink()
+            ? .connecting("Looking for reMarkable…") : .waitingForDevice
 
         retryTask = Task { [weak self] in
             guard let self else { return }
 
-            // Keep trying until something works or the session is stopped.
+            // Keep trying until something works or this attempt is replaced.
             // Failures here are nearly always transient — ssh on the tablet
             // isn't up yet, or the previous agent still holds the port — and
             // stopping at the first one used to mean that even unplugging and
             // replugging could not get the app going again.
-            while !Task.isCancelled && !self.stopped {
+            while !Task.isCancelled {
                 if self.failures > 0 {
                     try? await Task.sleep(for: .seconds(self.retryDelay))
                     guard !Task.isCancelled else { return }
@@ -222,7 +212,10 @@ final class MirrorSession {
                     }
                     self.agent = agent
                 } catch {
-                    FileHandle.standardError.write(Data("[agent-start] \(error)\n".utf8))
+                    // Replaced while ssh was still finding out that the cable
+                    // had gone; the state is the new attempt's to set now.
+                    guard !Task.isCancelled else { return }
+                    logLine("agent-start", "\(error)")
                     self.failures += 1
                     // Shown to the user, but not the end of the road: the loop
                     // goes round again after the backoff.
@@ -268,10 +261,9 @@ final class MirrorSession {
         let client = StreamClient(store: store)
         self.client = client
 
-        client.onReady = { [weak self] info in
+        client.onReady = { [weak self] in
             Task { @MainActor in
                 guard let self, self.client === client else { return }
-                self.info = info
                 self.state = .streaming
                 // A working stream clears the backoff, so the next hiccup gets
                 // retried promptly again.
@@ -288,35 +280,24 @@ final class MirrorSession {
                 guard let self, self.client === client,
                     let orientation = DeviceOrientation(rawValue: code)
                 else { return }
-                FileHandle.standardError.write(Data("[orientation] \(orientation)\n".utf8))
+                logLine("orientation", "\(orientation)")
                 self.orientation = orientation
             }
         }
-        client.onFrame = { [weak self] in
-            Task { @MainActor in self?.onFrame?() }
-        }
         // The pointer is drawn by the same renderer as the pixels, so moving
         // it is just another repaint.
-        client.onPen = { [weak self] in
+        client.onChange = { [weak self] in
             Task { @MainActor in self?.onFrame?() }
         }
-        client.onStats = { [weak self] stats in
-            Task { @MainActor in self?.stats = stats }
-        }
         client.onError = { [weak self] error in
-            FileHandle.standardError.write(Data("[stream] \(error)\n".utf8))
+            logLine("stream", "\(error)")
             Task { @MainActor in
-                // Ignore anything from a client we have already replaced:
-                // a dying connection can report more than once, and each one
-                // would otherwise restart the attempt that succeeded it.
-                guard let self, !self.stopped, self.client === client else { return }
-                // A dropped stream usually just means the cable came out.
-                // Fall back to waiting rather than showing a hard failure.
-                self.teardown()
-                // Counts as a failure so that a stream which dies the instant
-                // it comes up cannot spin the reconnect loop at full speed.
-                self.failures += 1
-                self.connect()
+                // Ignore anything from a client we have already replaced, or it
+                // would restart the attempt that succeeded it. A dropped stream
+                // usually just means the cable came out, so this falls back to
+                // waiting rather than showing a hard failure.
+                guard let self, self.client === client else { return }
+                self.reconnectAfterFailure()
             }
         }
         client.connect()
@@ -324,25 +305,23 @@ final class MirrorSession {
 
     /// Restarts the session if a live stream goes quiet.
     ///
-    /// The agent heartbeats every two seconds whatever the capture rate — the
-    /// beat comes from its own timer, not from the capture loop — so a long
-    /// silence means the link is wedged rather than idle or merely slow — and a cable pulled mid-stream does not reliably surface as a
-    /// socket error, it can just stop delivering. Only meaningful while the
-    /// window is visible, since a hidden window pauses the agent outright.
+    /// The agent heartbeats every two seconds whatever the capture rate, so a
+    /// long silence means the link is wedged rather than idle or merely slow.
+    /// A cable pulled mid-stream does not reliably surface as a socket error;
+    /// it can just stop delivering. Skipped while the window is hidden, when
+    /// nobody is there to see a stall.
     private func startWatchdog(for client: StreamClient) {
         watchdog?.cancel()
         watchdog = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(2))
-                guard let self, !self.stopped, self.client === client else { return }
-                guard self.isWindowVisible, self.state == .streaming else { continue }
-                guard client.secondsSinceLastMessage > 8 else { continue }
+                guard let self, self.client === client else { return }
+                guard self.isWindowVisible, self.state == .streaming,
+                    client.secondsSinceLastMessage > 8
+                else { continue }
 
-                FileHandle.standardError.write(
-                    Data("[stream] no data for 8s, reconnecting\n".utf8))
-                self.teardown()
-                self.failures += 1
-                self.connect()
+                logLine("stream", "no data for 8s, reconnecting")
+                self.reconnectAfterFailure()
                 return
             }
         }

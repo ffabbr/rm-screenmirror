@@ -13,20 +13,7 @@ EXE="RmMirror"
 BUNDLE_ID="dev.fabian.rmmirror"
 VOL="$APP_NAME Installer"
 
-echo "==> Cross-compiling capture agent (linux/arm/v7)"
-mkdir -p build mac/Sources/RmMirror/Resources
-GOOS=linux GOARCH=arm GOARM=7 CGO_ENABLED=0 \
-    go build -C agent -trimpath -ldflags="-s -w" -o ../build/rm-agent .
-cp build/rm-agent mac/Sources/RmMirror/Resources/rm-agent
-
-# SwiftPM's default build engine links through `clang --sysroot`, which leaves
-# the SDK version in LC_BUILD_VERSION at the deployment target (14.0). AppKit
-# reads that field to decide which look an app was written for, so the app got
-# the macOS 14 appearance on newer systems. -isysroot makes the linker record
-# the real SDK.
-SDK_FLAGS=(-Xswiftc -Xclang-linker -Xswiftc -isysroot
-           -Xswiftc -Xclang-linker -Xswiftc "$(xcrun --show-sdk-path)")
-swift build --package-path mac -c release "${SDK_FLAGS[@]}"
+./build.sh release
 BIN="$(swift build --package-path mac -c release --show-bin-path)"
 APP="$BIN/$APP_NAME.app"
 ICON="$ROOT/packaging/AppIcon.icns"
@@ -87,9 +74,8 @@ hdiutil create -srcfolder "$WORK" -volname "$VOL" -fs HFS+ -format UDRW -ov "$DM
 hdiutil attach "$DMG_TMP" -nobrowse -mountpoint "$MNT" >/dev/null
 
 # Apply the cached Finder layout. Deterministic and works non-interactively.
-# Note: a .DS_Store is keyed by volume name *and* item names, so the reference
-# copy shipped with the skill only supplies window geometry here. Run this
-# script once from Terminal.app to record a layout matching this app's name.
+# It is keyed by volume name *and* item names, so after changing either, delete
+# the cached copy and run this once from Terminal.app to record a new one.
 DS_CACHE="$ROOT/packaging/dmg_DS_Store"
 if [ -f "$DS_CACHE" ]; then
     cp "$DS_CACHE" "$MNT/.DS_Store"

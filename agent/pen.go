@@ -1,7 +1,8 @@
 package main
 
 import (
-	"encoding/binary"
+	"bytes"
+	"context"
 	"os"
 	"sync"
 	"time"
@@ -79,10 +80,7 @@ func (p *penTracker) publish(s penSample) {
 	if unchanged {
 		return
 	}
-	select {
-	case p.pulse <- struct{}{}:
-	default: // the sender already has a wake-up pending; it reads the latest
-	}
+	poke(p.pulse)
 }
 
 func (p *penTracker) latest() penSample {
@@ -99,40 +97,16 @@ func (p *penTracker) latest() penSample {
 func (p *penTracker) toScreen(s penSample, layout Layout) (x, y uint16) {
 	sx := int64(s.y) * int64(layout.Width) / int64(p.yMax)
 	sy := int64(p.xMax-s.x) * int64(layout.Height) / int64(p.xMax)
-	return uint16(clamp(sx, 0, int64(layout.Width-1))), uint16(clamp(sy, 0, int64(layout.Height-1)))
+	return uint16(min(max(sx, 0), int64(layout.Width-1))),
+		uint16(min(max(sy, 0), int64(layout.Height-1)))
 }
 
-func clamp(v, lo, hi int64) int64 {
-	if v < lo {
-		return lo
-	}
-	if v > hi {
-		return hi
-	}
-	return v
-}
-
-// penMessage builds the out-of-band frame carrying the pointer: a state byte
-// and the position in framebuffer pixels. Like a rotation, it rides the frame
-// header so the stream stays one ordered sequence.
-func penMessage(state uint8, x, y uint16) []byte {
-	out := make([]byte, 9+5)
-	out[0] = flagPen
-	binary.LittleEndian.PutUint32(out[1:5], 5)
-	binary.LittleEndian.PutUint32(out[5:9], 5)
-	out[9] = state
-	binary.LittleEndian.PutUint16(out[10:12], x)
-	binary.LittleEndian.PutUint16(out[12:14], y)
-	return out
-}
-
-// streamPen forwards the pointer to one client until it goes away.
+// streamPen forwards the pointer to one client until ctx is done.
 func streamPen(
-	out *lockedWriter, pen *penTracker, layout Layout, ctl *controlState,
-	stop, done <-chan struct{},
+	ctx context.Context, out *lockedWriter, pen *penTracker, layout Layout, ctl *controlState,
 ) {
-	// The mapping above is for the portrait buffer of 3.24+ firmware. The old
-	// landscape buffer would need its own, and nobody is left to test it on.
+	// toScreen is for the portrait buffer of 3.24+ firmware. The old landscape
+	// buffer would need its own, and nobody is left to test it on.
 	if layout.Width > layout.Height {
 		logf("pen pointer not supported with the %s framebuffer", layout.Format)
 		return
@@ -142,15 +116,13 @@ func streamPen(
 	for {
 		select {
 		case <-pen.pulse:
-		case <-stop:
-			return
-		case <-done:
+		case <-ctx.Done():
 			return
 		}
 
 		// Nobody is looking, so say nothing. Whatever the pen did meanwhile
 		// is still pending in the pulse, and goes out on resume.
-		if !ctl.waitWhilePaused(done) {
+		if !ctl.waitWhilePaused(ctx) {
 			return
 		}
 
@@ -165,7 +137,7 @@ func streamPen(
 		}
 		message := penMessage(state, x, y)
 		// The raw report can change while the pixel it maps to does not.
-		if string(message) == string(last) {
+		if bytes.Equal(message, last) {
 			continue
 		}
 		if _, err := out.Write(message); err != nil {
@@ -176,9 +148,7 @@ func streamPen(
 
 		select {
 		case <-time.After(penInterval):
-		case <-stop:
-			return
-		case <-done:
+		case <-ctx.Done():
 			return
 		}
 	}

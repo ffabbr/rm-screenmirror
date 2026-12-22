@@ -1,11 +1,10 @@
 package main
 
 import (
+	"context"
 	"encoding/binary"
 	"io"
-	"net"
 	"sync"
-	"sync/atomic"
 	"time"
 )
 
@@ -23,35 +22,48 @@ const (
 type controlState struct {
 	mu       sync.Mutex
 	paused   bool
-	resumeCh chan struct{}
+	resumed  chan struct{} // closed on resume, and replaced
+	interval time.Duration
 
-	intervalNanos atomic.Int64
+	// wake fires when there is a reason to look at the screen right away: the
+	// client came back, or asked for a different rate. Without it either would
+	// have to sit out whatever wait the capture loop is in, which at the slow
+	// end of the rate ladder is ten seconds.
+	wake chan struct{}
 }
 
 func newControlState(interval time.Duration) *controlState {
-	c := &controlState{resumeCh: make(chan struct{})}
-	c.intervalNanos.Store(int64(interval))
-	return c
+	return &controlState{
+		resumed:  make(chan struct{}),
+		interval: clampInterval(interval),
+		wake:     make(chan struct{}, 1),
+	}
+}
+
+// clampInterval guards against a client asking for something absurd. The upper
+// bound keeps a very slow setting from looking like a hang; the lower bound is
+// well past what the hardware can sustain anyway.
+func clampInterval(d time.Duration) time.Duration {
+	return min(max(d, 10*time.Millisecond), 60*time.Second)
 }
 
 // Interval is the current time between captures while the user is active.
 func (c *controlState) Interval() time.Duration {
-	return time.Duration(c.intervalNanos.Load())
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.interval
 }
 
 func (c *controlState) setInterval(d time.Duration) {
-	// Guard against a client asking for something absurd. The upper bound
-	// keeps a very slow setting from looking like a hang; the lower bound is
-	// well past what the hardware can sustain anyway.
-	if d < 10*time.Millisecond {
-		d = 10 * time.Millisecond
+	d = clampInterval(d)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.interval == d {
+		return
 	}
-	if d > 60*time.Second {
-		d = 60 * time.Second
-	}
-	if c.intervalNanos.Swap(int64(d)) != int64(d) {
-		logf("capture rate set to one frame every %v", d)
-	}
+	c.interval = d
+	logf("capture rate set to one frame every %v", d)
+	poke(c.wake)
 }
 
 func (c *controlState) setPaused(paused bool) {
@@ -61,52 +73,45 @@ func (c *controlState) setPaused(paused bool) {
 		return
 	}
 	c.paused = paused
-	if !paused {
-		close(c.resumeCh)
-		c.resumeCh = make(chan struct{})
-		logf("client window visible again; capture resumed")
+	if paused {
+		logf("client hid its window; capture paused")
 		return
 	}
-	logf("client hid its window; capture paused")
+	logf("client window visible again; capture resumed")
+	close(c.resumed)
+	c.resumed = make(chan struct{})
+	poke(c.wake)
 }
 
-// waitWhilePaused blocks while paused. It reports false if the agent is
-// shutting down.
-func (c *controlState) waitWhilePaused(done <-chan struct{}) bool {
-	for {
+// waitWhilePaused blocks while paused. It reports false once ctx is done,
+// paused or not.
+func (c *controlState) waitWhilePaused(ctx context.Context) bool {
+	for ctx.Err() == nil {
 		c.mu.Lock()
-		paused := c.paused
-		resume := c.resumeCh
+		paused, resumed := c.paused, c.resumed
 		c.mu.Unlock()
 
 		if !paused {
 			return true
 		}
 		select {
-		case <-resume:
-		case <-done:
-			return false
+		case <-resumed:
+		case <-ctx.Done():
 		}
 	}
+	return false
 }
 
-// readControl consumes control messages for as long as the connection lasts.
-// Messages can be split across reads, so this keeps a little parser state.
-func readControl(conn net.Conn, ctl *controlState, done <-chan struct{}) {
+// readControl consumes control messages until the connection ends.
+func readControl(conn io.Reader, ctl *controlState) error {
 	buf := make([]byte, 64)
-	var pending []byte // bytes of a partially received message
+	var pending []byte // messages can be split across reads
 
 	for {
 		n, err := conn.Read(buf)
 		if err != nil {
-			if err != io.EOF {
-				vlogf("control read: %v", err)
-			}
-			// Never leave the capture loop stuck paused after a disconnect.
-			ctl.setPaused(false)
-			return
+			return err
 		}
-
 		pending = append(pending, buf[:n]...)
 
 	parse:
@@ -130,11 +135,14 @@ func readControl(conn net.Conn, ctl *controlState, done <-chan struct{}) {
 				pending = pending[1:]
 			}
 		}
+	}
+}
 
-		select {
-		case <-done:
-			return
-		default:
-		}
+// poke leaves a wake-up in a channel with room for one. If one is already
+// waiting that is enough: whoever receives it looks at the latest state.
+func poke(ch chan<- struct{}) {
+	select {
+	case ch <- struct{}{}:
+	default:
 	}
 }

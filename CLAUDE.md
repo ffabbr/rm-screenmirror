@@ -24,12 +24,14 @@ overwritten by `build.sh`.
 ```sh
 ./build.sh                          # both halves, debug
 go vet -C agent ./... && go test -C agent ./...
-swift build --package-path mac      # app only, when the agent is untouched (see build.sh for SDK_FLAGS)
 SKIP_DMG=1 packaging/package.sh 1.5.0   # a real .app bundle, no DMG
 ```
 
-There are Go tests (`input_test.go`, `orientation_test.go`) but no Swift test
-target; the Swift side is verified by running it against a tablet.
+Do not call `swift build` directly for anything you intend to look at: without
+the `SDK_FLAGS` in `build.sh` the app gets the macOS 14 appearance.
+
+There are Go tests (`agent/*_test.go`) but no Swift test target; the Swift side
+is verified by running it against a tablet.
 
 ## Testing against a real tablet
 
@@ -83,8 +85,12 @@ pause and resume.
 - **Pixels never go over SSH.** SSH deploys and launches the agent; frames come
   back over plain TCP bound to `10.11.99.1` so the stream is not exposed to
   Wi-Fi. The tablet cannot encrypt at any useful rate.
-- **The wire format is versioned.** `protocolVersion` in `agent/main.go` and the
-  check in `StreamInfo.init` must agree; bump it on any incompatible change.
+- **The wire format is versioned.** `protocolVersion` in `agent/protocol.go` and
+  in `StreamInfo` must agree; bump it on any incompatible change.
+- **A pulled cable closes nothing.** Neither the stream nor the ssh session
+  holding the agent's stdin ends, so the agent would go on capturing for nobody.
+  `unackedTimeout` in `agent/main.go` is what notices, and it relies on the
+  heartbeat running even while capture is paused.
 - **The global shortcut asks for no permissions.** ⇧⌃⌥⌘C is a Carbon hot key
   (`GlobalHotKey.swift`). `NSEvent.addGlobalMonitorForEvents` would need
   Accessibility permission before the app worked at all, and could not stop the

@@ -3,8 +3,6 @@ package main
 import (
 	"encoding/binary"
 	"os"
-	"sync"
-	"sync/atomic"
 )
 
 // Watching the tablet's input devices is what keeps this cheap when nothing is
@@ -58,14 +56,7 @@ type ActivityWatcher struct {
 	pulse chan struct{}
 	pen   penTracker
 	files []*os.File
-	once  sync.Once
-	// seen counts interactions, so -v can confirm the input devices are
-	// really being decoded rather than silently producing nothing.
-	seen atomic.Int64
 }
-
-// Seen reports how many interactions have been observed.
-func (w *ActivityWatcher) Seen() int64 { return w.seen.Load() }
 
 // WatchActivity opens the input devices and starts watching them. It succeeds
 // even if some devices cannot be opened; check Available to find out whether
@@ -100,17 +91,8 @@ func (w *ActivityWatcher) Pulse() <-chan struct{} { return w.pulse }
 
 // Close stops watching. Closing the files unblocks the reader goroutines.
 func (w *ActivityWatcher) Close() {
-	w.once.Do(func() {
-		for _, f := range w.files {
-			f.Close()
-		}
-	})
-}
-
-func (w *ActivityWatcher) signal() {
-	select {
-	case w.pulse <- struct{}{}:
-	default: // a wake-up is already pending; one is enough
+	for _, f := range w.files {
+		f.Close()
 	}
 }
 
@@ -159,9 +141,8 @@ func (w *ActivityWatcher) watch(f *os.File, isPen bool) {
 			active = true
 		}
 		if active {
-			w.seen.Add(1)
 			vlogf("input activity on %s", f.Name())
-			w.signal()
+			poke(w.pulse)
 		}
 	}
 }
