@@ -27,12 +27,13 @@ struct MirrorWindow: View {
     /// keystroke that puts something on the pasteboard did anything at all.
     @State private var showCopied = false
     @State private var copiedFlashTask: Task<Void, Never>?
+    @State private var wantsPairing = false
 
     /// Window width below which the rate slider is dropped from the toolbar.
-    /// Measured on macOS 27: under 564pt the title, slider and three buttons no
+    /// Measured on macOS 27: under 598pt the title, slider and four buttons no
     /// longer fit and AppKit collapses the buttons behind an overflow chevron,
     /// which is worse than not offering the slider at all.
-    private static let rateSliderMinimumWidth: CGFloat = 570
+    private static let rateSliderMinimumWidth: CGFloat = 604
 
     /// What the mirror is actually drawn at: the tablet's own orientation,
     /// plus the user's turns.
@@ -52,6 +53,7 @@ struct MirrorWindow: View {
                 NSApplication.shared.appearance = theme.appearance
             }
             .overlay { statusOverlay }
+            .pairsForWiFi(session, when: $wantsPairing) { session.startWireless() }
             .overlay(alignment: .bottom) { copiedConfirmation }
             // Minimised, hidden, fully covered, or on another Space: in all of
             // those the tablet should stop working for us. Occlusion state
@@ -145,6 +147,11 @@ struct MirrorWindow: View {
                 }
 
                 ToolbarItemGroup {
+                    Toggle(isOn: wireless) {
+                        Label("Wireless", systemImage: "wifi")
+                    }
+                    .help(wirelessHelp)
+
                     // Hidden here only: the agent keeps forwarding the pen,
                     // which costs it no captures, so switching back on shows
                     // the dot at once rather than at the next movement.
@@ -179,6 +186,26 @@ struct MirrorWindow: View {
                     }
                 }
             }
+    }
+
+    /// The first press pairs, so there is only ever the one button to find.
+    private var wireless: Binding<Bool> {
+        Binding(
+            get: { session.isWireless },
+            set: { on in
+                if !on {
+                    session.stopWireless()
+                } else if session.isPaired {
+                    session.startWireless()
+                } else {
+                    wantsPairing = true
+                }
+            })
+    }
+
+    private var wirelessHelp: String {
+        if session.isWireless { return "Wireless is on: the mirror carries on without the cable" }
+        return session.isPaired ? "Mirror over Wi-Fi" : "Pair for Wi-Fi, with the cable in"
     }
 
     /// Whether an event is the "copy the screen" keystroke.
@@ -276,6 +303,20 @@ struct MirrorWindow: View {
         case .waitingForDevice:
             OverlayCard(systemImage: "cable.connector", title: "Waiting for reMarkable") {
                 Text("Connect the tablet with a USB cable.")
+                if session.isPaired {
+                    Button("Connect over Wi-Fi") { session.startWireless() }
+                }
+            }
+        case .waitingForWiFi:
+            OverlayCard(systemImage: "wifi.slash", title: "Can't reach the tablet") {
+                Text(
+                    """
+                    It is probably asleep: wake it and the mirror comes back. If it is \
+                    awake, give its Wi-Fi a minute, then check that both are on the same \
+                    network and that this app is allowed under Privacy & Security → \
+                    Local Network.
+                    """)
+                Button("Turn Off Wireless") { session.stopWireless() }
             }
         case .connecting(let message):
             OverlayCard(systemImage: nil, title: message) {

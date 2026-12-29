@@ -1,5 +1,6 @@
 // rm-agent runs on a reMarkable 2 and streams the screen over a plain TCP
-// socket on the USB link. It writes nothing to persistent storage and exits as
+// socket: on the USB link directly, and over Wi-Fi from the loopback interface
+// through an ssh tunnel. It writes nothing to persistent storage and exits as
 // soon as its client goes away.
 package main
 
@@ -21,7 +22,8 @@ import (
 // the ssh session holding our stdin. The kernel would keep retransmitting for
 // about fifteen minutes, and until it gave up we would capture every stroke
 // for a client that is not there. The heartbeat guarantees there is always
-// something to acknowledge.
+// something to acknowledge. Through a tunnel this never fires, and
+// -clientsilence does the job instead; see listenForClient.
 const unackedTimeout = 15 * time.Second
 
 var verbose bool
@@ -43,6 +45,7 @@ func main() {
 		grace      = flag.Duration("grace", 1500*time.Millisecond, "keep capturing at full rate this long after the last pen or touch event")
 		idlePoll   = flag.Duration("idlepoll", 5*time.Second, "while idle, look at the screen this often to catch changes no input event announces; 0 disables")
 		clientWait = flag.Duration("clientwait", 60*time.Second, "exit if no client connects within this long")
+		silence    = flag.Duration("clientsilence", 0, "hang up on a client that sends nothing for this long; for streams that arrive through a tunnel, which hides a lost link. 0 disables")
 		offset     = flag.Int64("offset", -1, "override the framebuffer pointer offset (debug)")
 		pngPath    = flag.String("png", "", "capture a single frame to this PNG file and exit (debug)")
 		scanDir    = flag.String("scan", "", "dump candidate frames for every known layout into this directory and exit (debug)")
@@ -94,6 +97,7 @@ func main() {
 		interval: time.Duration(float64(time.Second) / *maxFPS),
 		grace:    *grace,
 		idlePoll: *idlePoll,
+		silence:  *silence,
 	}
 	if err := serve(fb, *listenAddr, *clientWait, opts); err != nil {
 		logf("%v", err)

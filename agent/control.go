@@ -10,12 +10,14 @@ import (
 
 // The client sends control messages back up the same connection: whether
 // anyone is looking, and how often to capture. Both are things the user can
-// change at any moment, and neither is worth restarting the agent over.
+// change at any moment, and neither is worth restarting the agent over. Over
+// Wi-Fi it also says that it is still there; see listenForClient.
 
 const (
 	controlPause       = 0x00
 	controlResume      = 0x01
 	controlSetInterval = 0x02 // followed by a uint32 of milliseconds
+	controlStillHere   = 0x03 // means nothing beyond having arrived
 )
 
 // controlState is the live, client-adjustable state of the capture loop.
@@ -102,6 +104,40 @@ func (c *controlState) waitWhilePaused(ctx context.Context) bool {
 	return false
 }
 
+// deadlineReader is the half of a net.Conn that readControl's caller needs.
+type deadlineReader interface {
+	io.Reader
+	SetReadDeadline(time.Time) error
+}
+
+// silenceLimit fails a read once nothing has arrived for limit.
+type silenceLimit struct {
+	conn  deadlineReader
+	limit time.Duration
+}
+
+func (s silenceLimit) Read(p []byte) (int, error) {
+	if err := s.conn.SetReadDeadline(time.Now().Add(s.limit)); err != nil {
+		return 0, err
+	}
+	return s.conn.Read(p)
+}
+
+// listenForClient is readControl, except that a client which says nothing for
+// longer than silence counts as gone; 0 waits forever.
+//
+// This is what notices a lost link over Wi-Fi, where unackedTimeout cannot:
+// there the stream runs through an ssh tunnel, so our socket's other end is
+// dropbear, on this very machine. It goes on acknowledging everything we write
+// long after the Mac has walked out of range. Only the Mac itself can say that
+// it is still there, so over a tunnel it answers our heartbeats.
+func listenForClient(conn deadlineReader, ctl *controlState, silence time.Duration) error {
+	if silence <= 0 {
+		return readControl(conn, ctl)
+	}
+	return readControl(silenceLimit{conn, silence}, ctl)
+}
+
 // readControl consumes control messages until the connection ends.
 func readControl(conn io.Reader, ctl *controlState) error {
 	buf := make([]byte, 64)
@@ -130,6 +166,8 @@ func readControl(conn io.Reader, ctl *controlState) error {
 				ms := binary.LittleEndian.Uint32(pending[1:5])
 				ctl.setInterval(time.Duration(ms) * time.Millisecond)
 				pending = pending[5:]
+			case controlStillHere:
+				pending = pending[1:]
 			default:
 				vlogf("unknown control byte %#x; resynchronising", pending[0])
 				pending = pending[1:]

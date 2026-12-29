@@ -1,6 +1,6 @@
 # Working on this repo
 
-A macOS app that mirrors a reMarkable 2 over USB, plus the Go agent that runs on
+A macOS app that mirrors a reMarkable 2 over USB or Wi-Fi, plus the Go agent that runs on
 the tablet. `README.md` explains *how it works* — the framebuffer hunt, the tile
 protocol, the idle strategy — and is worth reading before changing either side.
 This file is about working on it.
@@ -43,6 +43,10 @@ ssh -o HostKeyAlgorithms=+ssh-rsa -o PubkeyAcceptedAlgorithms=+ssh-rsa \
     -i ~/.ssh/remarkable root@10.11.99.1
 ```
 
+Over Wi-Fi it is the same command with the tablet's own address, or
+`remarkable.local`. Unplugged is the only way to test that half: with the cable
+in, the app always uses the cable.
+
 Things that will waste your time otherwise:
 
 - **The app kills agents by name** (`kill $(pidof rm-agent)`) on every connect
@@ -82,15 +86,21 @@ pause and resume.
 - **Frames and messages share one ordered stream.** Orientation changes ride the
   frame header (`flagOrientation`) so they can never be applied out of step with
   the pixels around them. Every write goes through `lockedWriter`.
-- **Pixels never go over SSH.** SSH deploys and launches the agent; frames come
-  back over plain TCP bound to `10.11.99.1` so the stream is not exposed to
-  Wi-Fi. The tablet cannot encrypt at any useful rate.
+- **Plain pixels never touch Wi-Fi.** On USB, frames come over plain TCP bound to
+  `10.11.99.1`. On Wi-Fi the agent binds to loopback only and frames go through
+  the ssh tunnel. Never bind it to `wlan0` or to every interface.
+- **Host keys are learned over the cable only.** Over Wi-Fi ssh runs with
+  `StrictHostKeyChecking=yes` against the key stored for `10.11.99.1`, and must
+  never accept or replace one: the cable is what vouches for the tablet.
+- **Wireless never keeps the tablet awake**, and is off until asked for.
 - **The wire format is versioned.** `protocolVersion` in `agent/protocol.go` and
   in `StreamInfo` must agree; bump it on any incompatible change.
 - **A pulled cable closes nothing.** Neither the stream nor the ssh session
   holding the agent's stdin ends, so the agent would go on capturing for nobody.
   `unackedTimeout` in `agent/main.go` is what notices, and it relies on the
-  heartbeat running even while capture is paused.
+  heartbeat running even while capture is paused. Through a tunnel it cannot
+  notice, since dropbear acknowledges everything; there the app answers
+  heartbeats (`StreamClient.answersHeartbeats`) and `-clientsilence` counts.
 - **The global shortcut asks for no permissions.** ⇧⌃⌥⌘C is a Carbon hot key
   (`GlobalHotKey.swift`). `NSEvent.addGlobalMonitorForEvents` would need
   Accessibility permission before the app worked at all, and could not stop the

@@ -3,7 +3,10 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
+	"net"
+	"os"
 	"testing"
 	"time"
 )
@@ -89,6 +92,41 @@ func TestReadControlJoinsSplitMessages(t *testing.T) {
 	}
 	if !ctl.paused || ctl.Interval() != 500*time.Millisecond {
 		t.Errorf("paused %v, interval %v; want true, 500ms", ctl.paused, ctl.Interval())
+	}
+}
+
+func TestSilentClientIsHungUpOn(t *testing.T) {
+	const silence = 80 * time.Millisecond
+	agent, mac := net.Pipe()
+	defer mac.Close()
+	ctl := newControlState(time.Second)
+
+	done := make(chan error, 1)
+	go func() { done <- listenForClient(agent, ctl, silence) }()
+
+	// Saying anything at all, for several times the limit, keeps it going.
+	for range 8 {
+		if _, err := mac.Write([]byte{controlStillHere}); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(silence / 4)
+	}
+	select {
+	case err := <-done:
+		t.Fatalf("hung up on a client that was talking: %v", err)
+	default:
+	}
+	if ctl.paused || ctl.Interval() != time.Second {
+		t.Error("saying it is still here changed something")
+	}
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Errorf("err = %v, want a deadline", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Error("never hung up on a silent client")
 	}
 }
 

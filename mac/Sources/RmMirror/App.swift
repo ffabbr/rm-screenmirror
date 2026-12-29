@@ -16,7 +16,7 @@ struct RmMirrorApp: App {
                 .onAppear { session.start() }
         }
         // The tablet's shape, and just wide enough for the whole toolbar.
-        .defaultSize(width: 570, height: 760)
+        .defaultSize(width: 604, height: 760)
         .commands {
             CommandGroup(replacing: .newItem) {}
 

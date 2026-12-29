@@ -9,6 +9,14 @@ import Network
 final class StreamClient: @unchecked Sendable {
     private let store: FrameStore
     private let connection: NWConnection
+    /// Whether to tell the agent now and then that we are still here. Through a
+    /// tunnel it has no other way to find out that we are not.
+    ///
+    /// Said in reply to its heartbeats rather than on a timer of our own: a
+    /// hidden app's timers are at the mercy of App Nap, and a hidden mirror is
+    /// exactly when nothing else is being said.
+    private let answersHeartbeats: Bool
+    private var lastAnswer = Date.distantPast
     private let queue = DispatchQueue(label: "rm.stream")
 
     var onReady: (@Sendable () -> Void)?
@@ -67,14 +75,13 @@ final class StreamClient: @unchecked Sendable {
         }
     }
 
-    init(store: FrameStore) {
+    init(store: FrameStore, endpoint: NWEndpoint, answersHeartbeats: Bool) {
         self.store = store
+        self.answersHeartbeats = answersHeartbeats
         let options = NWProtocolTCP.Options()
-        // Latency matters much more than packet efficiency on a USB link.
+        // Latency matters much more than packet efficiency here.
         options.noDelay = true
-        connection = NWConnection(
-            host: .init(DeviceConnection.host), port: .init(rawValue: DeviceConnection.port)!,
-            using: .init(tls: nil, tcp: options))
+        connection = NWConnection(to: endpoint, using: .init(tls: nil, tcp: options))
     }
 
     func connect() {
@@ -133,6 +140,12 @@ final class StreamClient: @unchecked Sendable {
         send(Data([0x02]) + withUnsafeBytes(of: milliseconds.littleEndian) { Data($0) })
     }
 
+    private func answer() {
+        guard answersHeartbeats, Date().timeIntervalSince(lastAnswer) > 4 else { return }
+        lastAnswer = Date()
+        send(Data([0x03]))
+    }
+
     private func send(_ message: Data) {
         connection.send(content: message, completion: .contentProcessed { _ in })
     }
@@ -145,6 +158,7 @@ final class StreamClient: @unchecked Sendable {
             if let error { return self.fail(error) }
             if let data, !data.isEmpty {
                 self.noteActivity()
+                self.answer()
                 self.buffer.append(data)
                 do {
                     try self.consume()

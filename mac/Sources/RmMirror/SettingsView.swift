@@ -21,6 +21,9 @@ struct SettingsView: View {
     @AppStorage(ToolbarRatePreference.key) private var showsInToolbar = true
     @AppStorage(SmoothStrokesPreference.key) private var smoothsStrokes = false
     @AppStorage(Theme.key) private var theme = Theme.automatic
+    @State private var wantsPairing = false
+    @State private var asksToUnpair = false
+    @State private var unpairFailure: String?
 
     var body: some View {
         Form {
@@ -78,6 +81,34 @@ struct SettingsView: View {
             }
 
             Section {
+                LabeledContent(session.isPaired ? "Paired" : "Not paired") {
+                    if session.isPaired {
+                        Button("Unpair…") { asksToUnpair = true }
+                    } else {
+                        Button("Pair…") { wantsPairing = true }
+                    }
+                }
+            } header: {
+                Text("Wi-Fi")
+            } footer: {
+                explanation(unpairFailure ?? wifiAdvice)
+            }
+            .pairsForWiFi(session, when: $wantsPairing)
+            .confirmationDialog("Unpair the tablet?", isPresented: $asksToUnpair) {
+                Button("Unpair") { unpair(turningOffSSH: false) }
+                // The tablet's own switch can only be reached over the cable.
+                if DeviceConnection.hasUSBLink() {
+                    Button("Unpair and Turn Off SSH over Wi-Fi") { unpair(turningOffSSH: true) }
+                }
+            } message: {
+                Text(
+                    """
+                    The tablet goes on accepting SSH over Wi-Fi unless you turn that off \
+                    too, which takes the cable. Other tools may rely on it.
+                    """)
+            }
+
+            Section {
                 Toggle("Smooth strokes", isOn: $smoothsStrokes)
             } footer: {
                 explanation(
@@ -101,6 +132,27 @@ struct SettingsView: View {
         .formStyle(.grouped)
         .frame(width: 420)
         .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private var wifiAdvice: String {
+        session.isPaired
+            ? """
+            Turn on Wireless in the toolbar to mirror without the cable. It turns \
+            itself off after ten minutes hidden or out of reach, and never keeps the \
+            tablet awake.
+            """
+            : "Connect the cable once to pair, then mirror without it on the same network."
+    }
+
+    private func unpair(turningOffSSH: Bool) {
+        Task {
+            do {
+                try await session.unpair(turningOffSSH: turningOffSSH)
+                unpairFailure = nil
+            } catch {
+                unpairFailure = error.localizedDescription
+            }
+        }
     }
 
     private func explanation(_ text: String) -> some View {

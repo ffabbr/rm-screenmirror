@@ -21,6 +21,7 @@ type captureOptions struct {
 	interval time.Duration // between captures while active; the client can change it
 	grace    time.Duration // how long to stay active after the last sign of life
 	idlePoll time.Duration // longest wait between safety looks; 0 disables them
+	silence  time.Duration // how long the client may say nothing; 0 is forever
 }
 
 // streamTo runs the capture loop for one connected client, returning when the
@@ -39,6 +40,9 @@ func streamTo(
 	// has nothing to write and would never find out by itself.
 	ctx, hangUp := context.WithCancel(ctx)
 	defer hangUp()
+	// A client that stopped reading leaves writes blocked, and the loop stuck in
+	// one would never see that ctx is done.
+	defer context.AfterFunc(ctx, func() { conn.Close() })()
 
 	// Rotations arrive on the watcher's own goroutine, so every write to the
 	// socket has to go through one lock or two messages could interleave and
@@ -69,7 +73,7 @@ func streamTo(
 	ctl := newControlState(opts.interval)
 	go func() {
 		defer hangUp()
-		vlogf("control read: %v", readControl(conn, ctl))
+		vlogf("control read: %v", listenForClient(conn, ctl, opts.silence))
 	}()
 
 	go streamPen(ctx, out, &watcher.pen, fb.Layout, ctl)

@@ -1,7 +1,8 @@
 # reMarkable Mirror
 
 Mirrors a reMarkable 2's screen to a macOS window over the USB cable. Plug the
-tablet in, open the app, and the screen appears.
+tablet in, open the app, and the screen appears. Paired once, it also works
+[without the cable](#without-the-cable).
 
 Nothing is installed on the tablet. The capture agent is copied to `/tmp`,
 which is a tmpfs, so it is gone after a reboot — and it is killed the moment
@@ -11,7 +12,8 @@ you quit the app.
 
 The reMarkable desktop app mirrors over Wi-Fi, which keeps the radio powered
 and makes the tablet do the encoding. Over USB the tablet is charging anyway,
-and this sends only the pixels that changed.
+and this sends only the pixels that changed — which is also what makes its own
+Wi-Fi mode cheap.
 
 ## Download
 
@@ -50,6 +52,35 @@ The tablet's dropbear still offers an RSA host key, which current OpenSSH
 rejects by default, so the app passes `HostKeyAlgorithms=+ssh-rsa`. Known-hosts
 are kept in `~/Library/Application Support/RmMirror/known_hosts` rather than
 your personal file.
+
+## Without the cable
+
+With the cable in, press the **Wireless** button in the toolbar. The first press
+pairs: the app notes the tablet's Wi-Fi address and, if the tablet does not
+accept SSH over Wi-Fi yet, asks before turning that on (`rm-ssh-over-wlan on`,
+off by default since firmware 3.20). From then on the cable is optional. Unplug
+and the mirror carries on within a few seconds; or press the button any time both
+are on the same network. The cable is preferred whenever it is in.
+
+Turning SSH on is the one thing here that outlives a reboot. **Settings → Wi-Fi →
+Unpair** can turn it off again, with the cable in.
+
+Wireless is off until asked for, each time the app runs, and turns itself off
+after ten minutes with the window hidden or the tablet out of reach. It never
+keeps the tablet awake: the tablet falls asleep as it always does, the app says
+so, and the mirror returns when you wake it. Measured on battery, firmware
+3.29.2, awake with Wi-Fi on:
+
+| | |
+|---|---|
+| Not mirroring | 99 mA |
+| Mirroring, nothing changing | 106 mA |
+| Capturing flat out | 159 mA |
+
+Some networks, guest and university ones above all, keep their devices from
+reaching each other, and then this cannot work; a phone's hotspot may. On a mesh
+network the mirror can also drop out for up to a couple of minutes when the
+tablet moves to another access point, until the mesh works out where it went.
 
 ## Rotation
 
@@ -137,6 +168,18 @@ reconnects on its own. Four things are worth knowing if you touch this code:
   every stroke for a Mac that is gone. It gives up on a connection once 15 s of
   data has gone unacknowledged, and exits if nobody reconnects within 30 s.
 
+Over Wi-Fi the same problems come back in a different shape:
+
+- The stream runs through an ssh tunnel, so the agent's socket ends at dropbear
+  on the tablet itself, which acknowledges everything whether or not the Mac is
+  still there. The 15 s above can never run out. Instead the app answers the
+  heartbeats, and the agent hangs up after 15 s without an answer.
+- The tablet is found by name, `remarkable.local`, which it answers to on any
+  network, and at its last address where multicast is blocked.
+- An address on a network could be anyone's. The tablet's SSH host key is learned
+  only over the cable, and over Wi-Fi it has to match. A software update that
+  replaces the key takes plugging in once.
+
 ## How it works
 
 The rM2's `/dev/fb0` is a stub — the real pixels live inside the `xochitl`
@@ -154,11 +197,14 @@ Firmware layout, detected from `IMG_VERSION` in `/etc/os-release`:
 | `< 3.24` | 1872 × 1404 | gray16le, 2 B/px | `0` |
 | `>= 3.24` | 1404 × 1872 | BGRA32, 4 B/px | `2629632` |
 
-Pixels never travel over SSH — the tablet's CPU cannot encrypt a video stream
-at any useful rate. SSH only deploys and launches the agent; the agent then
-serves frames over plain TCP, bound to `10.11.99.1:9876` so the stream is not
-reachable over Wi-Fi even when Wi-Fi is on. The app holds the agent's stdin
-open, and the agent exits when that closes.
+On USB, pixels do not travel over SSH, which only deploys and launches the agent;
+the agent then serves frames over plain TCP, bound to `10.11.99.1:9876` so the
+stream is not reachable over Wi-Fi even when Wi-Fi is on. Over Wi-Fi it is bound
+to the tablet's loopback interface instead, and the ssh connection that launched
+it carries the stream to a socket file on the Mac. Encryption costs the tablet
+about 0.1 s of CPU per megabyte: too much for raw video, but only 1 ms for the
+few kilobytes of a changed line of handwriting. Either way the app holds the
+agent's stdin open, and the agent exits when that closes.
 
 Each frame is diffed against the previous one in 64×64 tiles. Only changed
 tiles are sent, collapsed to one byte per pixel unless the tile actually

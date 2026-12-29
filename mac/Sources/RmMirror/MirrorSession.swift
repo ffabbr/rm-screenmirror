@@ -1,14 +1,17 @@
 import Foundation
+import Network
 import Observation
 
 /// Drives the whole lifecycle: notice the tablet, launch the agent, stream,
-/// and recover when the cable comes out.
+/// and recover when the cable comes out — over Wi-Fi, if asked to.
 @MainActor
 @Observable
 final class MirrorSession {
     enum State: Equatable {
         case idle
         case waitingForDevice
+        /// Wireless is on, but nothing answers: asleep, or somewhere else.
+        case waitingForWiFi
         case connecting(String)
         case streaming
         case failed(String)
@@ -69,6 +72,7 @@ final class MirrorSession {
     init() {
         let stored = UserDefaults.standard.double(forKey: Self.captureRateKey)
         maxFPS = stored > 0 ? stored : CaptureRate.maximum
+        wifiAddress = UserDefaults.standard.string(forKey: Self.wifiAddressKey)
         linkMonitor = LinkMonitor { [weak self] in self?.linkChanged() }
     }
 
@@ -94,6 +98,7 @@ final class MirrorSession {
     /// one period of a rate that may be ten seconds long.
     func refreshWhilePaused() async {
         guard !isWindowVisible, state == .streaming, let client else { return }
+        lastUse = Date()
         client.setWatching(true)
         try? await Task.sleep(for: .milliseconds(500))
         // Read the flag again rather than assuming: the window may have come
@@ -101,12 +106,104 @@ final class MirrorSession {
         client.setWatching(isWindowVisible)
     }
 
+    // MARK: - Wireless
+
+    /// Whether to fall back on Wi-Fi when there is no cable. Off until asked
+    /// for, every time: a tablet in a bag should not find itself mirroring.
+    private(set) var isWireless = false
+
+    /// Where the tablet last was on Wi-Fi. Having one at all is what being
+    /// paired means; what makes it safe to use is the host key that ssh keeps
+    /// from having been connected by cable.
+    private(set) var wifiAddress: String? {
+        didSet { UserDefaults.standard.set(wifiAddress, forKey: Self.wifiAddressKey) }
+    }
+    var isPaired: Bool { wifiAddress != nil }
+
+    private static let wifiAddressKey = "wifiAddress"
+
+    /// How long wireless stays on with nobody watching or nothing to watch.
+    private static let wirelessPatience: TimeInterval = 10 * 60
+    private var lastUse = Date()
+    private var wirelessLimit: Task<Void, Never>?
+
+    /// Learns the tablet's Wi-Fi address over the cable. Returns false if the
+    /// tablet does not accept ssh over Wi-Fi and `turningOnSSH` did not say to
+    /// change that, which is a lasting setting and so the user's to decide.
+    func pair(turningOnSSH: Bool) async throws -> Bool {
+        let device = device
+        let address = try await Task.detached(priority: .userInitiated) { () -> String? in
+            var status = try device.wifiStatus()
+            if !status.acceptsSSH {
+                guard turningOnSSH else { return nil }
+                try device.setSSHOverWiFi(true)
+                // The tablet's script reports success either way.
+                status = try device.wifiStatus()
+                guard status.acceptsSSH else {
+                    throw DeviceConnection.ConnectionError.sshFailed(
+                        status: 0, output: "SSH over Wi-Fi did not turn on.")
+                }
+            }
+            guard let address = status.address else {
+                throw DeviceConnection.ConnectionError.tabletNotOnWiFi
+            }
+            return address
+        }.value
+        guard let address else { return false }
+        wifiAddress = address
+        return true
+    }
+
+    func unpair(turningOffSSH: Bool) async throws {
+        if turningOffSSH {
+            let device = device
+            try await Task.detached { try device.setSSHOverWiFi(false) }.value
+        }
+        stopWireless()
+        wifiAddress = nil
+    }
+
+    func startWireless() {
+        guard isPaired, !isWireless else { return }
+        isWireless = true
+        lastUse = Date()
+        wirelessLimit = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(10))
+                guard let self, !Task.isCancelled else { return }
+                // With the cable in, being on costs nothing.
+                if DeviceConnection.hasUSBLink()
+                    || (self.state == .streaming && self.isWindowVisible)
+                {
+                    self.lastUse = Date()
+                } else if Date().timeIntervalSince(self.lastUse) > Self.wirelessPatience {
+                    self.stopWireless()
+                }
+            }
+        }
+        // With the cable in there is nothing to do until it comes out.
+        if !DeviceConnection.hasUSBLink() { restart() }
+    }
+
+    func stopWireless() {
+        guard isWireless else { return }
+        isWireless = false
+        wirelessLimit?.cancel()
+        wirelessLimit = nil
+        if !DeviceConnection.hasUSBLink() { restart() }
+    }
+
+    // MARK: - Connecting
+
     private let device = DeviceConnection()
+    /// What the current attempt is using. Nil while still looking.
+    private var link: Link?
     private var agent: DeviceConnection.AgentProcess?
     private var client: StreamClient?
     private var retryTask: Task<Void, Never>?
     private var watchdog: Task<Void, Never>?
     private var linkMonitor: LinkMonitor?
+    private var cableSwitch: Task<Void, Never>?
 
     /// Consecutive failed attempts, which is what the backoff is computed from.
     /// Reset the moment a stream actually comes up.
@@ -153,6 +250,7 @@ final class MirrorSession {
         client = nil
         agent?.terminate()
         agent = nil
+        link = nil
     }
 
     /// Something about the machine's network interfaces changed, which usually
@@ -165,13 +263,41 @@ final class MirrorSession {
             break  // not started yet
         case .failed, .waitingForDevice:
             restart()
+        case .waitingForWiFi:
+            // Already asking every couple of seconds, so only the cable is
+            // news. Anything else would just make the window flicker.
+            if DeviceConnection.hasUSBLink() { restart() }
         case .connecting, .streaming:
+            if link?.isWiFi == true {
+                if DeviceConnection.hasUSBLink() { switchToCable() }
+                return
+            }
             // An attempt is already in flight, so normally it should be left to
             // succeed or fail on its own. The cable being gone is the exception
             // — nothing it is waiting on can happen now, and this is what makes
             // an unplug show the right screen at once instead of after the
-            // stall watchdog notices.
-            if !DeviceConnection.hasUSBLink() { restart() }
+            // stall watchdog notices. Unless it is still looking and may look on
+            // Wi-Fi, where a cable was never needed.
+            if !DeviceConnection.hasUSBLink(), link == .usb || !isWireless { restart() }
+        }
+    }
+
+    /// Moves a wireless session to the cable, once the tablet answers there.
+    /// The interface appears a second or two before that, which is no reason to
+    /// blank a mirror that is working.
+    private func switchToCable() {
+        guard cableSwitch == nil else { return }
+        cableSwitch = Task { [weak self] in
+            defer { self?.cableSwitch = nil }
+            for _ in 0..<15 {
+                let answers = await Task.detached {
+                    DeviceConnection.isReachable(DeviceConnection.usbHost)
+                }.value
+                guard let self, self.link?.isWiFi == true, DeviceConnection.hasUSBLink()
+                else { return }
+                if answers { return self.restart() }
+                try? await Task.sleep(for: .seconds(1))
+            }
         }
     }
 
@@ -179,8 +305,13 @@ final class MirrorSession {
         retryTask?.cancel()
         // Start from the truth rather than from "looking", so an unplugged Mac
         // never flashes a search it isn't doing.
-        state = DeviceConnection.hasUSBLink()
-            ? .connecting("Looking for reMarkable…") : .waitingForDevice
+        if DeviceConnection.hasUSBLink() {
+            state = .connecting("Looking for reMarkable…")
+        } else if isWireless {
+            state = .connecting("Looking for reMarkable on Wi-Fi…")
+        } else {
+            state = .waitingForDevice
+        }
 
         retryTask = Task { [weak self] in
             guard let self else { return }
@@ -196,27 +327,38 @@ final class MirrorSession {
                     guard !Task.isCancelled else { return }
                 }
 
-                await self.waitForDevice()
-                guard !Task.isCancelled else { return }
+                guard let link = await self.findTablet() else { return }
+                self.link = link
 
                 self.state = .connecting("Starting capture agent…")
                 let fps = self.maxFPS
+                let agent: DeviceConnection.AgentProcess
                 do {
-                    let agent = try await Task.detached(priority: .userInitiated) {
+                    let started = try await Task.detached(priority: .userInitiated) {
                         [device = self.device] in
-                        try device.startAgent(maxFPS: fps)
+                        try device.startAgent(over: link, maxFPS: fps)
                     }.value
                     guard !Task.isCancelled else {
-                        agent.terminate()
+                        started.terminate()
                         return
                     }
-                    self.agent = agent
+                    agent = started
+                    self.agent = started
                 } catch {
                     // Replaced while ssh was still finding out that the cable
                     // had gone; the state is the new attempt's to set now.
                     guard !Task.isCancelled else { return }
                     logLine("agent-start", "\(error)")
                     self.failures += 1
+                    self.link = nil
+                    // Falling asleep or walking off halfway is ordinary on
+                    // Wi-Fi. 255 is ssh itself failing, not the command.
+                    if link.isWiFi,
+                        case DeviceConnection.ConnectionError.sshFailed(status: 255, _) = error
+                    {
+                        self.state = .waitingForWiFi
+                        continue
+                    }
                     // Shown to the user, but not the end of the road: the loop
                     // goes round again after the backoff.
                     self.state = .failed(error.localizedDescription)
@@ -224,24 +366,35 @@ final class MirrorSession {
                 }
 
                 self.state = .connecting("Connecting to stream…")
-                // Give the agent a moment to bind its port before dialling it.
-                try? await Task.sleep(for: .milliseconds(400))
-                guard !Task.isCancelled else { return }
-                self.openStream()
+                self.openStream(to: agent.endpoint, over: link)
                 return
             }
         }
     }
 
-    /// Blocks until the tablet answers on port 22. Waiting for the cable is the
-    /// normal case, not an error.
+    /// Waits until the tablet answers on port 22, and says over what; nil if
+    /// cancelled first. Waiting for the cable is the normal case, not an error.
     ///
     /// No cable and a cable that hasn't finished booting are different
     /// situations, and the window says so: only the first is "connect the
-    /// tablet", and there is no point probing the network at all in that case.
-    private func waitForDevice() async {
+    /// tablet", and there is no point probing the network at all in that case —
+    /// unless wireless is on. The cable goes first even then: it is faster, and
+    /// it charges.
+    private func findTablet() async -> Link? {
         while !Task.isCancelled {
             guard DeviceConnection.hasUSBLink() else {
+                if isWireless {
+                    let last = wifiAddress
+                    let address = await Task.detached(priority: .userInitiated) {
+                        DeviceConnection.findOnWiFi(lastAddress: last)
+                    }.value
+                    guard !Task.isCancelled else { return nil }
+                    if let address { return .wifi(address) }
+                    // Asking costs a sleeping tablet nothing: its radio is off.
+                    state = .waitingForWiFi
+                    try? await Task.sleep(for: .seconds(2))
+                    continue
+                }
                 state = .waitingForDevice
                 try? await Task.sleep(for: .seconds(1))
                 continue
@@ -249,16 +402,18 @@ final class MirrorSession {
 
             state = .connecting("Looking for reMarkable…")
             if await Task.detached(priority: .userInitiated, operation: {
-                DeviceConnection.isDeviceReachable()
+                DeviceConnection.isReachable(DeviceConnection.usbHost)
             }).value {
-                return
+                return Task.isCancelled ? nil : .usb
             }
             try? await Task.sleep(for: .seconds(1))
         }
+        return nil
     }
 
-    private func openStream() {
-        let client = StreamClient(store: store)
+    private func openStream(to endpoint: NWEndpoint, over link: Link) {
+        let client = StreamClient(
+            store: store, endpoint: endpoint, answersHeartbeats: link.isWiFi)
         self.client = client
 
         client.onReady = { [weak self] in
@@ -268,6 +423,8 @@ final class MirrorSession {
                 // A working stream clears the backoff, so the next hiccup gets
                 // retried promptly again.
                 self.failures = 0
+                // It got here, so this is where to look next time.
+                if case .wifi(let address) = link { self.wifiAddress = address }
                 self.startWatchdog(for: client)
                 // Re-assert both settings: the window may have been hidden, or
                 // the rate changed, while we were reconnecting.
@@ -303,19 +460,25 @@ final class MirrorSession {
         client.connect()
     }
 
-    /// Restarts the session if a live stream goes quiet.
+    /// Restarts the session if a live stream goes quiet, and moves it if the
+    /// cable has come or gone.
     ///
     /// The agent heartbeats every two seconds whatever the capture rate, so a
     /// long silence means the link is wedged rather than idle or merely slow.
     /// A cable pulled mid-stream does not reliably surface as a socket error;
-    /// it can just stop delivering. Skipped while the window is hidden, when
-    /// nobody is there to see a stall.
+    /// it can just stop delivering. Silence is ignored while the window is
+    /// hidden, when nobody is there to see a stall.
     private func startWatchdog(for client: StreamClient) {
         watchdog?.cancel()
         watchdog = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(2))
                 guard let self, self.client === client else { return }
+                // LinkMonitor speaks up at the first sign of a change, which is
+                // before a new interface has its address and before an old one
+                // has lost it, so on its own it missed the cable both ways.
+                self.linkChanged()
+                guard self.client === client else { return }
                 guard self.isWindowVisible, self.state == .streaming,
                     client.secondsSinceLastMessage > 8
                 else { continue }
